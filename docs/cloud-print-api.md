@@ -45,13 +45,23 @@ Base URL 示例：`http://127.0.0.1:8000`
   "client_id": "factory-tsc-01",
   "job_type": "bartender",
   "last_poll_at": "2026-04-14T08:12:10.123456Z",
+  "last_poll_duration_ms": 35,
+  "last_poll_message": "云端暂无待打印任务",
+  "last_claim_at": "2026-04-14T08:12:08.123456Z",
   "last_success_at": "2026-04-14T08:12:09.998877Z",
   "last_error_at": "0001-01-01T00:00:00Z",
   "last_error": "",
+  "agent_started_at": "2026-04-14T08:00:00.000000Z",
   "current_job_code": "",
+  "current_stage": "no_job",
+  "current_stage_text": "云端无任务",
+  "last_print_duration_ms": 3850,
+  "last_report_duration_ms": 42,
   "claimed_count": 120,
   "success_count": 118,
-  "failed_count": 2
+  "failed_count": 2,
+  "skipped_count": 3,
+  "consecutive_failures": 0
 }
 ```
 
@@ -74,6 +84,9 @@ Base URL 示例：`http://127.0.0.1:8000`
   "poll_interval_ms": 2000,
   "long_poll_ms": 15000,
   "max_concurrent_jobs": 1,
+  "skip_jobs_before_startup": true,
+  "max_job_age_minutes": 30,
+  "missing_created_at_policy": "print",
   "template_mappings": {
     "label_shipping": "D:\\labels\\shipping.btw",
     "label_box": "D:\\labels\\box.btw"
@@ -115,6 +128,9 @@ Base URL 示例：`http://127.0.0.1:8000`
   "poll_interval_ms": 2000,
   "long_poll_ms": 15000,
   "max_concurrent_jobs": 1,
+  "skip_jobs_before_startup": true,
+  "max_job_age_minutes": 30,
+  "missing_created_at_policy": "print",
   "template_mappings": {
     "label_shipping": "D:\\labels\\shipping.btw"
   }
@@ -133,7 +149,19 @@ Base URL 示例：`http://127.0.0.1:8000`
 - `poll_interval_ms`: 轮询间隔；`<=0` 时默认 `2000`。运行时最低生效间隔为 `500ms`。
 - `long_poll_ms`: 拉取任务时传给云端的长轮询等待时长（毫秒）；`<=0` 默认 `15000`。
 - `max_concurrent_jobs`: 并发 worker 数；`<=0` 默认 `1`，最大 `8`。
+- `skip_jobs_before_startup`: 是否跳过本机云打印代理启动前创建的任务；默认 `true`。
+- `max_job_age_minutes`: 最大可打印任务年龄；默认 `30`，`0` 表示不按年龄限制，最大 `1440`。
+- `missing_created_at_policy`: 云端任务没有创建时间时的处理策略：
+  - `print`: 正常打印（默认，避免误跳过正常任务）。
+  - `skip`: 跳过不打印。
 - `template_mappings`: 模板编码到 `.btw` 文件绝对/相对路径映射；空 key/value 会被清理。
+
+旧任务保护说明：
+
+- Connector 不修改 Quantix 的取任务接口；任务被 `/api/print-jobs/next` 分配后，本机再判断是否应该打印。
+- 命中旧任务保护时不会调用 BarTender。
+- 由于不新增 Quantix 接口，Connector 会使用现有 `/failed` 回报，但错误信息会明确写为“跳过旧任务/跳过过期任务/跳过无创建时间任务，未执行打印”。
+- Connector 可识别任务里的 `created_at`、`create_time`、`createdAt`、`createTime` 字段，支持 RFC3339、`YYYY-MM-DD HH:mm:ss`、Unix 秒/毫秒时间戳。
 
 ### 2.5 查询最近任务记录
 
@@ -160,6 +188,53 @@ Base URL 示例：`http://127.0.0.1:8000`
         "bartender_exe": "C:\\Program Files\\Seagull\\BarTender 2022\\BarTend.exe",
         "output": ""
       }
+    }
+  ]
+}
+```
+
+### 2.6 查询任务流水
+
+- 方法与路径：`GET /api/print-agent/events`
+- 说明：返回最近关键事件，当前接口固定最多返回 60 条。
+- 展示文案已包含中文字段，适合直接给前端状态监视使用。
+- 事件只保存在内存中，最多保留最近 120 条；前端列表有滚动容器，不会无限向下挤压页面。
+
+常见阶段：
+
+- `polling` / `云端拉取中`
+- `claimed` / `已认领任务`
+- `queued` / `等待打印槽`
+- `executing` / `调用 BarTender`
+- `reporting` / `回传结果`
+- `success` / `打印完成`
+- `failed` / `打印失败`
+- `skipped_old` / `跳过旧任务`
+- `skipped_expired` / `跳过过期任务`
+- `skipped_missing_created_at` / `跳过无创建时间任务`
+- `poll_error` / `拉取失败`
+- `no_job` / `云端无任务`
+- `direct_received` / `收到直连请求`
+
+响应示例：
+
+```json
+{
+  "items": [
+    {
+      "time": "2026-04-14T08:12:09.998877Z",
+      "mode": "pull",
+      "mode_text": "云端拉取",
+      "job_id": 901,
+      "job_code": "JOB-20260414-000901",
+      "template_code": "label_shipping",
+      "printer_name": "ZDesigner ZT410",
+      "stage": "executing",
+      "stage_text": "调用 BarTender",
+      "status": "running",
+      "status_text": "进行中",
+      "message": "开始调用 BarTender 执行打印",
+      "duration_ms": 8
     }
   ]
 }
@@ -360,6 +435,8 @@ Base URL 示例：`http://127.0.0.1:8000`
 4. 生成临时 BTXML 并执行：
    - 命令：`BarTend.exe /XMLScript=<temp.btxml> /X`
 5. 执行成功后回报 `/success`；失败回报 `/failed`。
+
+云端拉取模式下，Connector 一旦从远程服务器认领到任务，后续等待并发打印槽、执行 BarTender、回传成功/失败会独立于轮询 worker 的生命周期继续完成。保存云打印配置、重启轮询 worker 等本地操作不会再把已认领任务误报为 `context canceled` 打印失败。
 
 字段补充：
 

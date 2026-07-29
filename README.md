@@ -20,6 +20,10 @@ go run ./cmd/server
 - 串口调试：端口扫描、开关连接、发送、读取、日志
 - 协议模板：创建/编辑/删除/单步测试
 
+外部系统调用设备控制接口请看：
+
+- [docs/external-device-control.md](D:\Code\Quantix-Cnnector-go\docs\external-device-control.md)
+
 ## 2. 技术栈
 
 - HTTP：Gin

@@ -214,7 +214,7 @@
 
 - 适配常见 MT-SICS/ASCII 串口称重设备
 - 支持轮询读取、手动去皮、手动清零
-- 默认命令：`SI`（读重量）、`T`（去皮）、`Z`（清零）
+- 默认命令：`SI`（读重量）、`T`（去皮）、`TAC`（清除皮重）、`Z`（清零）
 
 推荐连接参数（Windows）：
 
@@ -265,6 +265,12 @@
       "label": "去皮命令"
     },
     {
+      "name": "tare_clear_command",
+      "type": "string",
+      "default": "TAC\\r\\n",
+      "label": "清除皮重命令"
+    },
+    {
       "name": "zero_command",
       "type": "string",
       "default": "Z\\r\\n",
@@ -281,6 +287,12 @@
       "type": "int",
       "default": 1200,
       "label": "超时时间(ms)"
+    },
+    {
+      "name": "decimals",
+      "type": "int",
+      "default": 2,
+      "label": "显示小数位"
     },
     {
       "name": "line_pattern",
@@ -368,6 +380,16 @@
       }
     },
     {
+      "id": "tare_clear",
+      "name": "清除皮重",
+      "trigger": "manual",
+      "action": "serial.send",
+      "params": {
+        "data": "${tare_clear_command}",
+        "encoding": "ascii"
+      }
+    },
+    {
       "id": "zero",
       "name": "清零",
       "trigger": "manual",
@@ -381,6 +403,7 @@
   "output": {
     "weight": "${steps.parse_weight.result}",
     "unit": "${steps.parse_unit.result}",
+    "decimals": "${decimals}",
     "stability": "${steps.parse_status.result}",
     "raw_payload": "${steps.read_response.result.payload}",
     "transport": "serial",
@@ -406,7 +429,8 @@
 - **无需改代码**：不使用 `convert.to_number`，重量转换通过 `parse.expression` 的 `float(payload)` 完成
 - **串口接收参数**：当前后端使用 `timeout`，模板变量仍保留 `timeout_ms` 方便配置
 - **解析兼容性**：正则不锚定行首，可兼容前导空格、回显或控制字符；原始响应输出为 `raw_payload`
-- **手动控制**：`T` 去皮和 `Z` 清零放在 `steps` 中，并使用 `trigger: "manual"`
+- **手动控制**：`T` 去皮、`TAC` 清除皮重和 `Z` 清零放在 `steps` 中，并使用 `trigger: "manual"`
+- **显示小数位**：增加 `decimals` 变量并透传到 `output.decimals`，前端会据此保留 `5.00` 这类格式
 - **推荐轮询间隔**：0.2秒（可根据需要调整）
 
 更多历史模板参考：

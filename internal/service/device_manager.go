@@ -163,11 +163,13 @@ func (m *DeviceManager) stopDeviceLocked(ctx context.Context, deviceID uint) err
 	msg := rt.state.ToMessage()
 	rt.ioMu.Unlock()
 	m.publishEvent(msg)
-	m.mu.Lock()
-	if current := m.runtimes[deviceID]; current == rt {
-		delete(m.runtimes, deviceID)
+	if !timedOut {
+		m.mu.Lock()
+		if current := m.runtimes[deviceID]; current == rt {
+			delete(m.runtimes, deviceID)
+		}
+		m.mu.Unlock()
 	}
-	m.mu.Unlock()
 	if timedOut {
 		return fmt.Errorf("device runtime stop timeout: device_id=%d", deviceID)
 	}

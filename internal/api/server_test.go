@@ -132,12 +132,81 @@ func TestHealthContainsIndustrialMetrics(t *testing.T) {
 	if _, ok := body["status"]; !ok {
 		t.Fatalf("missing status in health")
 	}
+	if body["connector_contract_version"] != "1.1" {
+		t.Fatalf("unexpected connector contract version: %v", body["connector_contract_version"])
+	}
+	if body["workstation_code"] != "" || body["workstation_name"] != "" {
+		t.Fatalf("unconfigured workstation should be represented by empty strings: %v", body)
+	}
 	metrics, ok := body["metrics"].(map[string]any)
 	if !ok {
 		t.Fatalf("missing metrics object")
 	}
 	if _, ok := metrics["latency_p95_ms"]; !ok {
 		t.Fatalf("missing latency_p95_ms")
+	}
+}
+
+func TestHealthContainsConfiguredWorkstationWhenNoDevicesAreRunning(t *testing.T) {
+	ts, _, _ := newTestServerWithConfig(t, config.Settings{
+		DBType:          "sqlite",
+		DBName:          filepath.Join(t.TempDir(), "quantix-health-test.db"),
+		APIKey:          "test-key",
+		WorkstationCode: "ws-b-weigh-01",
+		WorkstationName: "B线称量一",
+	})
+
+	var body map[string]any
+	getJSON(t, ts.URL+"/health", "", &body)
+	if body["workstation_code"] != "WS-B-WEIGH-01" || body["workstation_name"] != "B线称量一" {
+		t.Fatalf("unexpected workstation health fields: %v", body)
+	}
+	if body["runtime_count"] != float64(0) {
+		t.Fatalf("expected no running devices, got %v", body["runtime_count"])
+	}
+}
+
+func TestWorkstationAPIValidatesAndPersistsConfiguration(t *testing.T) {
+	original, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd failed: %v", err)
+	}
+	configDir := t.TempDir()
+	if err := os.Chdir(configDir); err != nil {
+		t.Fatalf("chdir failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(original) })
+	if err := os.WriteFile("quantix.local.json", []byte(`{"api_key":"keep-key","print_agent":{"server_url":"http://print.example"}}`), 0o644); err != nil {
+		t.Fatalf("write local config failed: %v", err)
+	}
+
+	ts, _, cfg := newTestServer(t)
+	status, body := putJSON(t, ts.URL+"/api/workstation", cfg.APIKey, map[string]any{
+		"workstation_code": " ws-b-weigh-01 ",
+		"workstation_name": " B线称量一 ",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("update workstation expected 200, got %d, body=%s", status, string(body))
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(body, &saved); err != nil {
+		t.Fatalf("decode workstation response failed: %v", err)
+	}
+	if saved["workstation_code"] != "WS-B-WEIGH-01" || saved["workstation_name"] != "B线称量一" {
+		t.Fatalf("unexpected saved workstation response: %v", saved)
+	}
+
+	var health map[string]any
+	getJSON(t, ts.URL+"/health", "", &health)
+	if health["workstation_code"] != "WS-B-WEIGH-01" {
+		t.Fatalf("health was not updated after save: %v", health)
+	}
+	localData, err := os.ReadFile("quantix.local.json")
+	if err != nil {
+		t.Fatalf("read saved config failed: %v", err)
+	}
+	if !strings.Contains(string(localData), `"api_key": "keep-key"`) || !strings.Contains(string(localData), `"server_url": "http://print.example"`) {
+		t.Fatalf("other local settings were lost: %s", string(localData))
 	}
 }
 
@@ -255,6 +324,12 @@ func newTestServer(t *testing.T) (*httptest.Server, *service.DeviceManager, conf
 		BackendPort:           0,
 		SimulateOnConnectFail: true,
 	}
+	return newTestServerWithConfig(t, cfg)
+}
+
+func newTestServerWithConfig(t *testing.T, cfg config.Settings) (*httptest.Server, *service.DeviceManager, config.Settings) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
 	db, err := store.OpenDB(cfg)
 	if err != nil {
 		t.Fatalf("open db failed: %v", err)
@@ -311,6 +386,24 @@ func postJSON(t *testing.T, url, apiKey string, payload any) (int, []byte) {
 	defer resp.Body.Close()
 	body := []byte{}
 	body, _ = io.ReadAll(resp.Body)
+	return resp.StatusCode, body
+}
+
+func putJSON(t *testing.T, url, apiKey string, payload any) (int, []byte) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload failed: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPut, url, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT %s failed: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, body
 }
 

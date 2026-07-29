@@ -2,10 +2,14 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 type Settings struct {
@@ -22,21 +26,26 @@ type Settings struct {
 	FrontendHost          string
 	FrontendPort          int
 	SimulateOnConnectFail bool
+	WorkstationCode       string
+	WorkstationName       string
 	PrintAgent            PrintAgentSettings
 }
 
 type PrintAgentSettings struct {
-	Enabled             bool              `json:"enabled"`
-	ServerURL           string            `json:"server_url"`
-	AgentAPIKey         string            `json:"agent_api_key"`
-	ClientID            string            `json:"client_id"`
-	JobType             string            `json:"job_type"`
-	DefaultPrinterName  string            `json:"default_printer_name"`
-	BartenderExecutable string            `json:"bartender_executable"`
-	PollIntervalMS      int               `json:"poll_interval_ms"`
-	LongPollMS          int               `json:"long_poll_ms"`
-	MaxConcurrentJobs   int               `json:"max_concurrent_jobs"`
-	TemplateMappings    map[string]string `json:"template_mappings"`
+	Enabled                bool              `json:"enabled"`
+	ServerURL              string            `json:"server_url"`
+	AgentAPIKey            string            `json:"agent_api_key"`
+	ClientID               string            `json:"client_id"`
+	JobType                string            `json:"job_type"`
+	DefaultPrinterName     string            `json:"default_printer_name"`
+	BartenderExecutable    string            `json:"bartender_executable"`
+	PollIntervalMS         int               `json:"poll_interval_ms"`
+	LongPollMS             int               `json:"long_poll_ms"`
+	MaxConcurrentJobs      int               `json:"max_concurrent_jobs"`
+	SkipJobsBeforeStartup  *bool             `json:"skip_jobs_before_startup,omitempty"`
+	MaxJobAgeMinutes       *int              `json:"max_job_age_minutes,omitempty"`
+	MissingCreatedAtPolicy string            `json:"missing_created_at_policy"`
+	TemplateMappings       map[string]string `json:"template_mappings"`
 }
 
 func Load() Settings {
@@ -59,14 +68,23 @@ func Load() Settings {
 		FrontendHost:          getenv("FRONTEND_HOST", "127.0.0.1"),
 		FrontendPort:          atoi(getenv("FRONTEND_PORT", "8001"), 8001),
 		SimulateOnConnectFail: parseBool(getenv("SIMULATE_ON_CONNECT_FAIL", "false")),
+		WorkstationCode:       normalizeWorkstationCode(envOrLocal("WORKSTATION_CODE", local.WorkstationCode)),
+		WorkstationName:       normalizeWorkstationName(envOrLocal("WORKSTATION_NAME", local.WorkstationName)),
 		PrintAgent:            normalizePrintAgentSettings(local.PrintAgent),
 	}
 }
 
 type localConfig struct {
-	APIKey     string             `json:"api_key"`
-	PrintAgent PrintAgentSettings `json:"print_agent"`
+	APIKey          string             `json:"api_key"`
+	WorkstationCode string             `json:"workstation_code"`
+	WorkstationName string             `json:"workstation_name"`
+	PrintAgent      PrintAgentSettings `json:"print_agent"`
 }
+
+var (
+	workstationCodeRegex = regexp.MustCompile(`^[A-Z0-9_-]{1,64}$`)
+	localConfigMu        sync.Mutex
+)
 
 func localConfigPath() string {
 	return filepath.Join(".", "quantix.local.json")
@@ -86,20 +104,68 @@ func loadLocalConfig() localConfig {
 }
 
 func SaveAPIKey(apiKey string) error {
+	localConfigMu.Lock()
+	defer localConfigMu.Unlock()
 	cfg := loadLocalConfig()
 	cfg.APIKey = strings.TrimSpace(apiKey)
 	return saveLocalConfig(cfg)
 }
 
 func SavePrintAgentSettings(settings PrintAgentSettings) error {
-	path := localConfigPath()
+	localConfigMu.Lock()
+	defer localConfigMu.Unlock()
 	cfg := loadLocalConfig()
 	cfg.PrintAgent = normalizePrintAgentSettings(settings)
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
+	return saveLocalConfig(cfg)
+}
+
+func SaveWorkstationSettings(code, name string) error {
+	code = normalizeWorkstationCode(code)
+	name = normalizeWorkstationName(name)
+	if err := ValidateWorkstationCode(code); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	if utf8.RuneCountInString(name) > 64 {
+		return fmt.Errorf("workstation_name must be at most 64 characters")
+	}
+
+	localConfigMu.Lock()
+	defer localConfigMu.Unlock()
+	cfg := loadLocalConfig()
+	cfg.WorkstationCode = code
+	cfg.WorkstationName = name
+	return saveLocalConfig(cfg)
+}
+
+func ValidateWorkstationCode(code string) error {
+	code = normalizeWorkstationCode(code)
+	if !workstationCodeRegex.MatchString(code) {
+		return fmt.Errorf("workstation_code must match ^[A-Z0-9_-]{1,64}$")
+	}
+	return nil
+}
+
+func NormalizeWorkstationCode(code string) string {
+	return normalizeWorkstationCode(code)
+}
+
+func NormalizeWorkstationName(name string) string {
+	return normalizeWorkstationName(name)
+}
+
+func normalizeWorkstationCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
+func normalizeWorkstationName(name string) string {
+	return strings.TrimSpace(name)
+}
+
+func envOrLocal(key, local string) string {
+	if value, ok := os.LookupEnv(key); ok {
+		return value
+	}
+	return local
 }
 
 func saveLocalConfig(cfg localConfig) error {
@@ -134,6 +200,12 @@ func normalizePrintAgentSettings(in PrintAgentSettings) PrintAgentSettings {
 	if out.MaxConcurrentJobs > 8 {
 		out.MaxConcurrentJobs = 8
 	}
+	out.SkipJobsBeforeStartup = normalizeBoolPtr(out.SkipJobsBeforeStartup, true)
+	out.MaxJobAgeMinutes = normalizeIntPtr(out.MaxJobAgeMinutes, 30, 0, 1440)
+	out.MissingCreatedAtPolicy = strings.ToLower(strings.TrimSpace(out.MissingCreatedAtPolicy))
+	if out.MissingCreatedAtPolicy != "skip" {
+		out.MissingCreatedAtPolicy = "print"
+	}
 	if out.TemplateMappings == nil {
 		out.TemplateMappings = map[string]string{}
 	}
@@ -148,6 +220,28 @@ func normalizePrintAgentSettings(in PrintAgentSettings) PrintAgentSettings {
 	}
 	out.TemplateMappings = cleaned
 	return out
+}
+
+func normalizeBoolPtr(in *bool, fallback bool) *bool {
+	v := fallback
+	if in != nil {
+		v = *in
+	}
+	return &v
+}
+
+func normalizeIntPtr(in *int, fallback, min, max int) *int {
+	v := fallback
+	if in != nil {
+		v = *in
+	}
+	if v < min {
+		v = min
+	}
+	if max > min && v > max {
+		v = max
+	}
+	return &v
 }
 
 func getenv(key, fallback string) string {

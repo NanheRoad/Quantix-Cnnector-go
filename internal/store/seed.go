@@ -88,7 +88,9 @@ func systemTemplates() []ProtocolTemplate {
 				"variables":[
 					{"name":"read_command","type":"string","default":"SIU\\r\\n","label":"Read Command"},
 					{"name":"tare_command","type":"string","default":"T\\r\\n","label":"Tare Command"},
+					{"name":"tare_clear_command","type":"string","default":"TAC\\r\\n","label":"Tare Clear Command"},
 					{"name":"zero_command","type":"string","default":"Z\\r\\n","label":"Zero Command"},
+					{"name":"decimals","type":"int","default":2,"label":"Display Decimals"},
 					{"name":"receive_size","type":"int","default":64,"label":"Receive Size"},
 					{"name":"timeout_ms","type":"int","default":80,"label":"Timeout ms"},
 					{"name":"line_pattern","type":"string","default":"^[A-Z]{1,3}\\s+([A-Z])\\s+([-+]?[0-9]+(?:\\\\.[0-9]+)?)\\s+([A-Za-z]+)","label":"SICS Line Pattern"}
@@ -100,11 +102,13 @@ func systemTemplates() []ProtocolTemplate {
 					{"id":"parse_weight","name":"Parse Weight","trigger":"poll","action":"transform.regex_extract","params":{"input":"${steps.read_resp.result.payload}","pattern":"${line_pattern}","group":2},"parse":{"type":"expression","expression":"float(payload)"}},
 					{"id":"parse_unit","name":"Parse Unit","trigger":"poll","action":"transform.regex_extract","params":{"input":"${steps.read_resp.result.payload}","pattern":"${line_pattern}","group":3}},
 					{"id":"tare","name":"Tare","trigger":"manual","action":"tcp.send","params":{"data":"${tare_command}","encoding":"ascii","wait_ack":true,"ack_timeout":"${timeout_ms}","ack_size":"${receive_size}","ack_pattern":"^[A-Z]{1,3}.*"}},
+					{"id":"tare_clear","name":"Tare Clear","trigger":"manual","action":"tcp.send","params":{"data":"${tare_clear_command}","encoding":"ascii","wait_ack":true,"ack_timeout":"${timeout_ms}","ack_size":"${receive_size}","ack_pattern":"^[A-Z]{1,3}.*"}},
 					{"id":"zero","name":"Zero","trigger":"manual","action":"tcp.send","params":{"data":"${zero_command}","encoding":"ascii","wait_ack":true,"ack_timeout":"${timeout_ms}","ack_size":"${receive_size}","ack_pattern":"^[A-Z]{1,3}.*"}}
 				],
 				"output":{
 					"weight":"${steps.parse_weight.result}",
 					"unit":"${steps.parse_unit.result}",
+					"decimals":"${decimals}",
 					"stability":"${steps.parse_status.result}",
 					"raw_payload":"${steps.read_resp.result.payload}",
 					"transport":"tcp",

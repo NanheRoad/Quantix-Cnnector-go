@@ -12,7 +12,7 @@ const state = {
   protocols: [],
   devices: [],
   controlManualSteps: [],
-  printAgent: { config: null, status: null, jobs: [], dirty: false, candidates: [] },
+  printAgent: { config: null, status: null, jobs: [], events: [], dirty: false, candidates: [] },
   serialSeq: 0,
   serialLogs: [],
   protocolEditors: {
@@ -88,6 +88,12 @@ function formatTimestamp(raw) {
   const ss = pad2(d.getSeconds());
   const ms = pad3(d.getMilliseconds());
   return `${y}年${m}月${day}日 ${hh}时${mm}分${ss}秒${ms}毫秒`;
+}
+function formatDurationMS(value) {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (n < 1000) return `${Math.round(n)} ms`;
+  return `${(n / 1000).toFixed(2)} s`;
 }
 function safeParseJSON(text, fallback) {
   try {
@@ -222,6 +228,11 @@ function resolveWeightDecimals(rt) {
   if (Number.isFinite(Number(direct))) return Number(direct);
   const payload = rt.payload || {};
   if (Number.isFinite(Number(payload.decimals))) return Number(payload.decimals);
+  const raw = typeof payload.raw_payload === 'string' ? payload.raw_payload : '';
+  if (raw) {
+    const match = raw.match(/[-+]?[0-9]+(?:\.([0-9]+))?/);
+    if (match && match[1]) return match[1].length;
+  }
   return null;
 }
 
@@ -745,12 +756,70 @@ function renderDashboardMetrics() {
   ].join(' | ');
 }
 
+function renderWorkstation(health = state.health || {}) {
+  const box = el('dashboard-workstation');
+  if (!box) return;
+  const code = String(health.workstation_code || '').trim();
+  const name = String(health.workstation_name || '').trim();
+  if (!code) {
+    box.innerHTML = '<strong class="workstation-warning">未配置称量工位代码</strong><span>请在“设置”中完成工位配置。</span>';
+    return;
+  }
+  box.innerHTML = `<span class="workstation-label">当前称量工位</span><strong class="mono">${escapeHTML(code)}</strong>${name ? `<span>${escapeHTML(name)}</span>` : ''}`;
+}
+
 async function refreshDashboardMetrics() {
   try {
     state.health = await api('/health');
+    renderWorkstation();
     renderDashboardMetrics();
   } catch (e) {
     el('dashboard-metrics').innerHTML = `<span class="err">读取健康指标失败: ${e.message}</span>`;
+  }
+}
+
+async function refreshWorkstationSettings() {
+  try {
+    const data = await api('/api/workstation');
+    el('workstation-code').value = data.workstation_code || '';
+    el('workstation-name').value = data.workstation_name || '';
+    el('workstation-result').className = '';
+    el('workstation-result').textContent = '';
+  } catch (e) {
+    el('workstation-result').className = 'err';
+    el('workstation-result').textContent = `读取工位配置失败: ${e.message}`;
+  }
+}
+
+async function saveWorkstation() {
+  const code = el('workstation-code').value.trim().toUpperCase();
+  const name = el('workstation-name').value.trim();
+  const result = el('workstation-result');
+  if (!/^[A-Z0-9_-]{1,64}$/.test(code)) {
+    result.className = 'err';
+    result.textContent = '工位代码必填，且只能包含 A-Z、0-9、_、-，长度为 1-64。';
+    return;
+  }
+  if ([...name].length > 64) {
+    result.className = 'err';
+    result.textContent = '工位名称不能超过 64 个字符。';
+    return;
+  }
+  try {
+    const data = await api('/api/workstation', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workstation_code: code, workstation_name: name }),
+    });
+    el('workstation-code').value = data.workstation_code || '';
+    el('workstation-name').value = data.workstation_name || '';
+    state.health = { ...(state.health || {}), ...data };
+    renderWorkstation();
+    result.className = 'ok';
+    result.textContent = '工位配置已保存。';
+  } catch (e) {
+    result.className = 'err';
+    result.textContent = `保存失败: ${e.message}`;
   }
 }
 
@@ -992,9 +1061,21 @@ function extractManualSteps(template) {
 }
 
 function findQuickStepId(manualSteps, command) {
-  const keywords = command === 'tare' ? ['tare', '去皮'] : command === 'zero' ? ['zero', '清零', '置零', '归零'] : [];
+  const exactId = command === 'tare_clear' ? ['tare_clear', 'clear_tare'] : [command];
+  for (const step of manualSteps) {
+    const id = String(step.id || '').toLowerCase();
+    if (exactId.includes(id)) return step.id;
+  }
+  const keywords = command === 'tare'
+    ? ['tare', '去皮']
+    : command === 'tare_clear'
+      ? ['tare_clear', 'tac', 'clear tare', 'tare clear', '清皮', '清除皮重']
+      : command === 'zero'
+        ? ['zero', '清零', '置零', '归零']
+        : [];
   for (const step of manualSteps) {
     const text = `${step.id} ${step.name} ${step.action}`.toLowerCase();
+    if (command === 'tare' && /tare[_\-\s]?clear|clear[_\-\s]?tare|tac/.test(text)) continue;
     if (keywords.some(k => text.includes(k))) return step.id;
   }
   return null;
@@ -1053,6 +1134,7 @@ async function runControl(mode) {
   if (!deviceId) return;
   let stepId = el('control-step').value;
   if (mode === 'tare') stepId = findQuickStepId(state.controlManualSteps, 'tare');
+  if (mode === 'tare_clear') stepId = findQuickStepId(state.controlManualSteps, 'tare_clear');
   if (mode === 'zero') stepId = findQuickStepId(state.controlManualSteps, 'zero');
   if (!stepId) {
     el('control-result').className = 'err';
@@ -1066,7 +1148,7 @@ async function runControl(mode) {
       body: JSON.stringify({ step_id: stepId, params }),
     });
     el('control-result').className = 'ok';
-    const modeText = mode === 'tare' ? '去皮' : mode === 'zero' ? '清零' : '手动';
+    const modeText = mode === 'tare' ? '去皮' : mode === 'tare_clear' ? '清皮' : mode === 'zero' ? '清零' : '手动';
     el('control-result').textContent = `执行成功：${modeText}（${stepId}）`;
     el('control-detail').textContent = pretty(withDecodedRawPayload(result));
   } catch (e) {
@@ -1198,16 +1280,32 @@ function renderPrintAgentStatus(status) {
     el('print-agent-status').innerHTML = '暂无状态';
     return;
   }
+  const health = !status.enabled
+    ? '未启用'
+    : status.running
+      ? (Number(status.consecutive_failures || 0) > 0 ? `运行中，连续失败 ${Number(status.consecutive_failures || 0)} 次` : '运行正常')
+      : '未运行';
   const cards = [
+    ['总体状态', health],
     ['启用状态', status.enabled ? '是' : '否'],
     ['运行状态', status.running ? '运行中' : '未运行'],
+    ['当前阶段', status.current_stage_text || '-'],
     ['客户端 ID', status.client_id || '-'],
     ['服务端地址', status.server_url || '-'],
+    ['代理启动时间', formatTimestamp(status.agent_started_at)],
     ['当前任务', status.current_job_code || '-'],
+    ['活动任务数', Number(status.active_jobs || 0)],
+    ['工作并发数', Number(status.worker_count || 0)],
     ['成功次数', Number(status.success_count || 0)],
     ['失败次数', Number(status.failed_count || 0)],
+    ['跳过次数', Number(status.skipped_count || 0)],
     ['最近轮询', formatTimestamp(status.last_poll_at)],
+    ['轮询耗时', formatDurationMS(status.last_poll_duration_ms)],
+    ['轮询结果', status.last_poll_message || '-'],
+    ['最近认领', formatTimestamp(status.last_claim_at)],
     ['最近成功', formatTimestamp(status.last_success_at)],
+    ['打印耗时', formatDurationMS(status.last_print_duration_ms)],
+    ['回传耗时', formatDurationMS(status.last_report_duration_ms)],
     ['最近错误', status.last_error || '-'],
   ];
   el('print-agent-status').innerHTML = `<div class="status-grid">
@@ -1216,6 +1314,35 @@ function renderPrintAgentStatus(status) {
       <span class="value">${escapeHTML(String(value))}</span>
     </div>`).join('')}
   </div>`;
+}
+
+function renderPrintAgentEvents(items) {
+  const rows = (Array.isArray(items) ? items : []).slice(0, 30);
+  if (!rows.length) {
+    el('print-agent-events').innerHTML = '<div class="diag">暂无任务流水</div>';
+    return;
+  }
+  el('print-agent-events').innerHTML = `<div class="event-table-wrap"><table class="event-table"><thead><tr>
+    <th>时间</th><th>阶段</th><th>任务</th><th>模式</th><th>耗时</th><th>说明</th>
+  </tr></thead><tbody>
+    ${rows.map(item => {
+      const status = item.status || '';
+      const title = [
+        item.message || '',
+        item.recommendation ? `处理建议：${item.recommendation}` : '',
+        item.template_code ? `模板：${item.template_code}` : '',
+        item.printer_name ? `打印机：${item.printer_name}` : '',
+      ].filter(Boolean).join('\n');
+      return `<tr class="event-row ${escapeHTML(status)}" title="${escapeHTML(title)}">
+        <td>${escapeHTML(formatTimestamp(item.time))}</td>
+        <td><span class="event-pill">${escapeHTML(item.stage_text || item.stage || '处理中')}</span></td>
+        <td class="mono event-code">${escapeHTML(item.job_code || item.job_id || '-')}</td>
+        <td>${escapeHTML(item.mode_text || '-')}</td>
+        <td>${escapeHTML(formatDurationMS(item.duration_ms))}</td>
+        <td class="event-message">${escapeHTML(item.message || '-')}</td>
+      </tr>`;
+    }).join('')}
+  </tbody></table></div>`;
 }
 
 function renderPrintAgentJobs(items) {
@@ -1232,7 +1359,7 @@ function renderPrintAgentJobs(items) {
       <td>${escapeHTML(item.job_code || item.job_id || '-')}</td>
       <td>${escapeHTML(item.template_code || '-')}</td>
       <td>${escapeHTML(item.printer_name || '-')}</td>
-      <td>${escapeHTML(item.status || '-')}</td>
+      <td>${escapeHTML(item.status === 'success' ? '成功' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '已跳过' : item.status || '-')}</td>
       <td>${escapeHTML(item.message || '-')}</td>
     </tr>`).join('')}
   </tbody></table>`;
@@ -1240,14 +1367,16 @@ function renderPrintAgentJobs(items) {
 
 async function refreshPrintAgent(force = false) {
   try {
-    const [config, status, jobs] = await Promise.all([
+    const [config, status, jobs, events] = await Promise.all([
       api('/api/print-agent/config'),
       api('/api/print-agent/status'),
       api('/api/print-agent/jobs'),
+      api('/api/print-agent/events'),
     ]);
     state.printAgent.config = config;
     state.printAgent.status = status;
     state.printAgent.jobs = jobs.items || [];
+    state.printAgent.events = events.items || [];
 
     if (force || !state.printAgent.dirty) {
       el('print-agent-enabled').value = config.enabled ? 'true' : 'false';
@@ -1256,6 +1385,9 @@ async function refreshPrintAgent(force = false) {
       el('print-agent-client-id').value = config.client_id || '';
       el('print-agent-job-type').value = config.job_type || 'bartender';
       el('print-agent-poll-interval').value = Number(config.poll_interval_ms || 2000);
+      el('print-agent-skip-before-startup').value = config.skip_jobs_before_startup === false ? 'false' : 'true';
+      el('print-agent-max-job-age').value = Number(config.max_job_age_minutes ?? 30);
+      el('print-agent-missing-created-at-policy').value = config.missing_created_at_policy === 'skip' ? 'skip' : 'print';
       el('print-agent-default-printer').value = config.default_printer_name || '';
       el('print-agent-template-mappings').value = pretty(config.template_mappings || {});
       await refreshPrintAgentCandidates(config.bartender_executable || '');
@@ -1263,6 +1395,7 @@ async function refreshPrintAgent(force = false) {
     }
     el('print-agent-error').textContent = '';
     renderPrintAgentStatus(status);
+    renderPrintAgentEvents(state.printAgent.events);
     renderPrintAgentJobs(state.printAgent.jobs);
   } catch (e) {
     el('print-agent-error').textContent = `加载云打印状态失败: ${e.message}`;
@@ -1278,6 +1411,9 @@ async function savePrintAgentConfig() {
       client_id: el('print-agent-client-id').value.trim(),
       job_type: el('print-agent-job-type').value.trim() || 'bartender',
       poll_interval_ms: Number(el('print-agent-poll-interval').value || 2000),
+      skip_jobs_before_startup: el('print-agent-skip-before-startup').value === 'true',
+      max_job_age_minutes: Number(el('print-agent-max-job-age').value || 0),
+      missing_created_at_policy: el('print-agent-missing-created-at-policy').value === 'skip' ? 'skip' : 'print',
       default_printer_name: el('print-agent-default-printer').value.trim(),
       bartender_executable: el('print-agent-bartender-exe').value.trim(),
       template_mappings: parseJSONOrThrow(el('print-agent-template-mappings').value, '模板映射'),
@@ -1644,6 +1780,7 @@ function refreshCurrentTab() {
   if (state.activeTab === 'protocols') refreshProtocols();
   if (state.activeTab === 'print-agent') refreshPrintAgent(false);
   if (state.activeTab === 'serial-debug') refreshSerialRuntime();
+  if (state.activeTab === 'settings') refreshWorkstationSettings();
 }
 
 function bindEvents() {
@@ -1655,6 +1792,7 @@ function bindEvents() {
   el('test-device-connection-btn').addEventListener('click', testDeviceConnection);
   el('control-device').addEventListener('change', () => loadControlSteps({ preferredStepId: '' }));
   el('control-tare').addEventListener('click', () => runControl('tare'));
+  el('control-clear-tare').addEventListener('click', () => runControl('tare_clear'));
   el('control-zero').addEventListener('click', () => runControl('zero'));
   el('control-run').addEventListener('click', () => runControl('custom'));
   el('debug-device').addEventListener('change', refreshDebugRuntime);
@@ -1715,6 +1853,9 @@ function bindEvents() {
     'print-agent-client-id',
     'print-agent-job-type',
     'print-agent-poll-interval',
+    'print-agent-skip-before-startup',
+    'print-agent-max-job-age',
+    'print-agent-missing-created-at-policy',
     'print-agent-default-printer',
     'print-agent-bartender-exe',
     'print-agent-template-code',
@@ -1732,6 +1873,7 @@ function bindEvents() {
   el('serial-close').addEventListener('click', serialClose);
   el('serial-send').addEventListener('click', serialSend);
   el('serial-clear').addEventListener('click', clearSerialLogs);
+  el('workstation-save').addEventListener('click', saveWorkstation);
 }
 
 async function boot() {

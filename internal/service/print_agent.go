@@ -27,6 +27,11 @@ var defaultBarTenderExecutableCandidates = []string{
 	`C:\Program Files (x86)\Seagull\BarTender Suite\BarTend.exe`,
 }
 
+const (
+	printAgentReportTimeout   = 30 * time.Second
+	printAgentMaxEventRecords = 120
+)
+
 func ListBarTenderExecutableCandidates() []string {
 	out := make([]string, 0, len(defaultBarTenderExecutableCandidates))
 	seen := map[string]struct{}{}
@@ -47,21 +52,31 @@ func ListBarTenderExecutableCandidates() []string {
 }
 
 type PrintAgentStatus struct {
-	Enabled        bool      `json:"enabled"`
-	Running        bool      `json:"running"`
-	WorkerCount    int       `json:"worker_count"`
-	ActiveJobs     int       `json:"active_jobs"`
-	ServerURL      string    `json:"server_url"`
-	ClientID       string    `json:"client_id"`
-	JobType        string    `json:"job_type"`
-	LastPollAt     time.Time `json:"last_poll_at"`
-	LastSuccessAt  time.Time `json:"last_success_at"`
-	LastErrorAt    time.Time `json:"last_error_at"`
-	LastError      string    `json:"last_error"`
-	CurrentJobCode string    `json:"current_job_code"`
-	ClaimedCount   int       `json:"claimed_count"`
-	SuccessCount   int       `json:"success_count"`
-	FailedCount    int       `json:"failed_count"`
+	Enabled              bool      `json:"enabled"`
+	Running              bool      `json:"running"`
+	WorkerCount          int       `json:"worker_count"`
+	ActiveJobs           int       `json:"active_jobs"`
+	ServerURL            string    `json:"server_url"`
+	ClientID             string    `json:"client_id"`
+	JobType              string    `json:"job_type"`
+	LastPollAt           time.Time `json:"last_poll_at"`
+	LastPollDurationMS   int64     `json:"last_poll_duration_ms"`
+	LastPollMessage      string    `json:"last_poll_message"`
+	LastClaimAt          time.Time `json:"last_claim_at"`
+	LastSuccessAt        time.Time `json:"last_success_at"`
+	LastErrorAt          time.Time `json:"last_error_at"`
+	LastError            string    `json:"last_error"`
+	AgentStartedAt       time.Time `json:"agent_started_at"`
+	CurrentJobCode       string    `json:"current_job_code"`
+	CurrentStage         string    `json:"current_stage"`
+	CurrentStageText     string    `json:"current_stage_text"`
+	LastPrintDurationMS  int64     `json:"last_print_duration_ms"`
+	LastReportDurationMS int64     `json:"last_report_duration_ms"`
+	ClaimedCount         int       `json:"claimed_count"`
+	SuccessCount         int       `json:"success_count"`
+	FailedCount          int       `json:"failed_count"`
+	SkippedCount         int       `json:"skipped_count"`
+	ConsecutiveFailures  int       `json:"consecutive_failures"`
 }
 
 type PrintAgentJobRecord struct {
@@ -73,6 +88,24 @@ type PrintAgentJobRecord struct {
 	Status       string         `json:"status"`
 	Message      string         `json:"message"`
 	Result       map[string]any `json:"result"`
+}
+
+type PrintAgentEvent struct {
+	Time           time.Time      `json:"time"`
+	Mode           string         `json:"mode"`
+	ModeText       string         `json:"mode_text"`
+	JobID          int            `json:"job_id"`
+	JobCode        string         `json:"job_code"`
+	TemplateCode   string         `json:"template_code"`
+	PrinterName    string         `json:"printer_name"`
+	Stage          string         `json:"stage"`
+	StageText      string         `json:"stage_text"`
+	Status         string         `json:"status"`
+	StatusText     string         `json:"status_text"`
+	Message        string         `json:"message"`
+	DurationMS     int64          `json:"duration_ms"`
+	Detail         map[string]any `json:"detail,omitempty"`
+	Recommendation string         `json:"recommendation,omitempty"`
 }
 
 type DirectPrintJob struct {
@@ -89,6 +122,8 @@ type PrintAgentService struct {
 	cfg     config.PrintAgentSettings
 	status  PrintAgentStatus
 	history []PrintAgentJobRecord
+	events  []PrintAgentEvent
+	started time.Time
 	cancel  context.CancelFunc
 	done    chan struct{}
 	client  *http.Client
@@ -97,15 +132,18 @@ type PrintAgentService struct {
 
 func NewPrintAgentService(cfg config.PrintAgentSettings) *PrintAgentService {
 	cfg = normalizeAgentCfg(cfg)
+	started := time.Now()
 	return &PrintAgentService{
 		cfg: cfg,
 		status: PrintAgentStatus{
-			Enabled:     cfg.Enabled,
-			ServerURL:   cfg.ServerURL,
-			ClientID:    cfg.ClientID,
-			JobType:     cfg.JobType,
-			WorkerCount: cfg.MaxConcurrentJobs,
+			Enabled:        cfg.Enabled,
+			ServerURL:      cfg.ServerURL,
+			ClientID:       cfg.ClientID,
+			JobType:        cfg.JobType,
+			WorkerCount:    cfg.MaxConcurrentJobs,
+			AgentStartedAt: started,
 		},
+		started: started,
 		client:  &http.Client{Timeout: 30 * time.Second},
 		execSem: make(chan struct{}, cfg.MaxConcurrentJobs),
 	}
@@ -181,10 +219,13 @@ func (s *PrintAgentService) startLocked(_ context.Context, cfg config.PrintAgent
 	}
 	loopCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	started := time.Now()
+	s.started = started
 	s.cancel = cancel
 	s.done = done
 	s.status.Running = true
 	s.status.WorkerCount = workerCount
+	s.status.AgentStartedAt = started
 	go func(localCfg config.PrintAgentSettings, workers int) {
 		defer close(done)
 		var wg sync.WaitGroup
@@ -228,6 +269,25 @@ func (s *PrintAgentService) Jobs(limit int) []PrintAgentJobRecord {
 		out = append(out, s.history[i])
 	}
 	return out
+}
+
+func (s *PrintAgentService) Events(limit int) []PrintAgentEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 || limit > len(s.events) {
+		limit = len(s.events)
+	}
+	out := make([]PrintAgentEvent, 0, limit)
+	for i := len(s.events) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, s.events[i])
+	}
+	return out
+}
+
+func (s *PrintAgentService) agentStartedAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
 }
 
 func (s *PrintAgentService) TriggerPoll() error {
@@ -278,7 +338,18 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 	}
 	s.mu.Lock()
 	s.status.CurrentJobCode = task.JobCode
+	s.status.CurrentStage = "direct_received"
+	s.status.CurrentStageText = printAgentStageText("direct_received")
 	s.status.ActiveJobs++
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         "direct",
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "direct_received",
+		Status:       "ok",
+		Message:      "收到远程直连打印请求",
+	})
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -295,7 +366,9 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 		return PrintAgentJobRecord{}, ctx.Err()
 	default:
 	}
-	result, execErr := s.executeTaskLimited(ctx, task, cfg)
+	printStarted := time.Now()
+	result, execErr := s.executeTaskLimited(ctx, task, cfg, "direct")
+	printDuration := time.Since(printStarted).Milliseconds()
 	record := PrintAgentJobRecord{
 		Time:         time.Now(),
 		JobCode:      task.JobCode,
@@ -311,6 +384,20 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 		s.status.FailedCount++
 		s.status.LastErrorAt = time.Now()
 		s.status.LastError = execErr.Error()
+		s.status.LastPrintDurationMS = printDuration
+		s.status.ConsecutiveFailures++
+		s.status.CurrentStage = "failed"
+		s.status.CurrentStageText = printAgentStageText("failed")
+		s.pushEventLocked(PrintAgentEvent{
+			Mode:         "direct",
+			JobCode:      task.JobCode,
+			TemplateCode: task.TemplateCode,
+			PrinterName:  task.PrinterName,
+			Stage:        "failed",
+			Status:       "failed",
+			Message:      execErr.Error(),
+			DurationMS:   printDuration,
+		})
 		s.mu.Unlock()
 		return record, execErr
 	}
@@ -320,7 +407,21 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 	s.mu.Lock()
 	s.status.SuccessCount++
 	s.status.LastSuccessAt = time.Now()
+	s.status.LastPrintDurationMS = printDuration
 	s.status.LastError = ""
+	s.status.ConsecutiveFailures = 0
+	s.status.CurrentStage = "success"
+	s.status.CurrentStageText = printAgentStageText("success")
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         "direct",
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "success",
+		Status:       "ok",
+		Message:      "直连打印完成",
+		DurationMS:   printDuration,
+	})
 	s.mu.Unlock()
 	return record, nil
 }
@@ -365,21 +466,118 @@ func (s *PrintAgentService) loop(ctx context.Context, cfg config.PrintAgentSetti
 	}
 }
 
+type printAgentSkipDecision struct {
+	Skip    bool
+	Stage   string
+	Message string
+	Result  map[string]any
+}
+
+func (s *PrintAgentService) shouldSkipPulledTask(task *remotePrintJob, cfg config.PrintAgentSettings) printAgentSkipDecision {
+	started := s.agentStartedAt()
+	now := time.Now()
+	result := map[string]any{
+		"job_code":                  task.JobCode,
+		"created_at":                formatTimeForResult(task.CreatedAt),
+		"agent_started_at":          formatTimeForResult(started),
+		"skip_jobs_before_startup":  boolPtrValue(cfg.SkipJobsBeforeStartup, true),
+		"max_job_age_minutes":       intPtrValue(cfg.MaxJobAgeMinutes, 30),
+		"missing_created_at_policy": strings.TrimSpace(cfg.MissingCreatedAtPolicy),
+	}
+	if task.CreatedAt.IsZero() {
+		if strings.EqualFold(strings.TrimSpace(cfg.MissingCreatedAtPolicy), "skip") {
+			return printAgentSkipDecision{
+				Skip:    true,
+				Stage:   "skipped_missing_created_at",
+				Message: "跳过无创建时间任务：任务未携带 created_at/create_time，未执行打印",
+				Result:  result,
+			}
+		}
+		return printAgentSkipDecision{}
+	}
+	if boolPtrValue(cfg.SkipJobsBeforeStartup, true) && !started.IsZero() && task.CreatedAt.Before(started) {
+		return printAgentSkipDecision{
+			Skip:    true,
+			Stage:   "skipped_old",
+			Message: fmt.Sprintf("跳过旧任务：任务创建时间 %s 早于本机云打印启动时间 %s，未执行打印", formatTimeForResult(task.CreatedAt), formatTimeForResult(started)),
+			Result:  result,
+		}
+	}
+	maxAgeMinutes := intPtrValue(cfg.MaxJobAgeMinutes, 30)
+	if maxAgeMinutes > 0 {
+		cutoff := now.Add(-time.Duration(maxAgeMinutes) * time.Minute)
+		if task.CreatedAt.Before(cutoff) {
+			return printAgentSkipDecision{
+				Skip:    true,
+				Stage:   "skipped_expired",
+				Message: fmt.Sprintf("跳过过期任务：任务创建时间 %s 已超过最大任务年龄 %d 分钟，未执行打印", formatTimeForResult(task.CreatedAt), maxAgeMinutes),
+				Result:  result,
+			}
+		}
+	}
+	return printAgentSkipDecision{}
+}
+
 func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentSettings) (bool, error) {
+	pollStarted := time.Now()
 	s.mu.Lock()
-	s.status.LastPollAt = time.Now()
+	s.status.LastPollAt = pollStarted
+	s.status.CurrentStage = "polling"
+	s.status.CurrentStageText = printAgentStageText("polling")
+	s.status.LastPollMessage = "正在向云端拉取任务"
 	s.mu.Unlock()
 	task, err := s.claimNextJob(ctx, cfg)
+	pollDuration := time.Since(pollStarted).Milliseconds()
 	if err != nil {
+		s.mu.Lock()
+		s.status.LastPollDurationMS = pollDuration
+		s.status.LastPollMessage = err.Error()
+		s.status.LastErrorAt = time.Now()
+		s.status.LastError = err.Error()
+		s.status.ConsecutiveFailures++
+		s.status.CurrentStage = "poll_error"
+		s.status.CurrentStageText = printAgentStageText("poll_error")
+		s.pushEventLocked(PrintAgentEvent{
+			Mode:       "pull",
+			Stage:      "poll_error",
+			Status:     "failed",
+			Message:    err.Error(),
+			DurationMS: pollDuration,
+		})
+		s.mu.Unlock()
 		return false, err
 	}
 	if task == nil {
+		s.mu.Lock()
+		s.status.LastPollDurationMS = pollDuration
+		s.status.LastPollMessage = "云端暂无待打印任务"
+		if s.status.ActiveJobs == 0 {
+			s.status.CurrentStage = "no_job"
+			s.status.CurrentStageText = printAgentStageText("no_job")
+		}
+		s.mu.Unlock()
 		return false, nil
 	}
 	s.mu.Lock()
 	s.status.ClaimedCount++
+	s.status.LastClaimAt = time.Now()
+	s.status.LastPollDurationMS = pollDuration
+	s.status.LastPollMessage = "已从云端认领任务"
 	s.status.CurrentJobCode = task.JobCode
+	s.status.CurrentStage = "claimed"
+	s.status.CurrentStageText = printAgentStageText("claimed")
 	s.status.ActiveJobs++
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         "pull",
+		JobID:        task.ID,
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "claimed",
+		Status:       "ok",
+		Message:      "已从云端认领任务",
+		DurationMS:   pollDuration,
+	})
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -391,9 +589,78 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 		}
 		s.mu.Unlock()
 	}()
-	result, execErr := s.executeTaskLimited(ctx, task, cfg)
+	if decision := s.shouldSkipPulledTask(task, cfg); decision.Skip {
+		reportCtx, cancel := context.WithTimeout(context.Background(), printAgentReportTimeout)
+		reportStarted := time.Now()
+		reportErr := s.reportFailed(reportCtx, cfg, task, decision.Message, decision.Result)
+		reportDuration := time.Since(reportStarted).Milliseconds()
+		cancel()
+		s.pushHistory(PrintAgentJobRecord{
+			Time:         time.Now(),
+			JobID:        task.ID,
+			JobCode:      task.JobCode,
+			TemplateCode: task.TemplateCode,
+			PrinterName:  task.PrinterName,
+			Status:       "skipped",
+			Message:      decision.Message,
+			Result:       decision.Result,
+		})
+		s.mu.Lock()
+		s.status.SkippedCount++
+		s.status.LastReportDurationMS = reportDuration
+		s.status.CurrentStage = decision.Stage
+		s.status.CurrentStageText = printAgentStageText(decision.Stage)
+		s.status.LastPollMessage = decision.Message
+		if reportErr != nil {
+			s.status.LastErrorAt = time.Now()
+			s.status.LastError = reportErr.Error()
+			s.status.ConsecutiveFailures++
+		} else {
+			s.status.LastError = ""
+		}
+		s.pushEventLocked(PrintAgentEvent{
+			Mode:         "pull",
+			JobID:        task.ID,
+			JobCode:      task.JobCode,
+			TemplateCode: task.TemplateCode,
+			PrinterName:  task.PrinterName,
+			Stage:        decision.Stage,
+			Status:       "skipped",
+			Message:      decision.Message,
+			DurationMS:   reportDuration,
+			Detail: map[string]any{
+				"report_duration_ms": reportDuration,
+				"report_error":       errorString(reportErr),
+				"created_at":         formatTimeForResult(task.CreatedAt),
+			},
+		})
+		s.mu.Unlock()
+		return true, nil
+	}
+	jobCtx := context.Background()
+	printStarted := time.Now()
+	result, execErr := s.executeTaskLimited(jobCtx, task, cfg, "pull")
+	printDuration := time.Since(printStarted).Milliseconds()
 	if execErr != nil {
-		_ = s.reportFailed(ctx, cfg, task, execErr.Error(), result)
+		reportCtx, cancel := context.WithTimeout(context.Background(), printAgentReportTimeout)
+		s.mu.Lock()
+		s.status.CurrentStage = "reporting"
+		s.status.CurrentStageText = printAgentStageText("reporting")
+		s.pushEventLocked(PrintAgentEvent{
+			Mode:         "pull",
+			JobID:        task.ID,
+			JobCode:      task.JobCode,
+			TemplateCode: task.TemplateCode,
+			PrinterName:  task.PrinterName,
+			Stage:        "reporting",
+			Status:       "running",
+			Message:      "正在回传打印失败结果",
+		})
+		s.mu.Unlock()
+		reportStarted := time.Now()
+		reportErr := s.reportFailed(reportCtx, cfg, task, execErr.Error(), result)
+		reportDuration := time.Since(reportStarted).Milliseconds()
+		cancel()
 		s.pushHistory(PrintAgentJobRecord{
 			Time:         time.Now(),
 			JobID:        task.ID,
@@ -408,10 +675,49 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 		s.status.FailedCount++
 		s.status.LastErrorAt = time.Now()
 		s.status.LastError = execErr.Error()
+		s.status.LastPrintDurationMS = printDuration
+		s.status.LastReportDurationMS = reportDuration
+		s.status.ConsecutiveFailures++
+		s.status.CurrentStage = "failed"
+		s.status.CurrentStageText = printAgentStageText("failed")
+		s.pushEventLocked(PrintAgentEvent{
+			Mode:         "pull",
+			JobID:        task.ID,
+			JobCode:      task.JobCode,
+			TemplateCode: task.TemplateCode,
+			PrinterName:  task.PrinterName,
+			Stage:        "failed",
+			Status:       "failed",
+			Message:      execErr.Error(),
+			DurationMS:   printDuration,
+			Detail: map[string]any{
+				"report_duration_ms": reportDuration,
+				"report_error":       errorString(reportErr),
+			},
+		})
 		s.mu.Unlock()
 		return true, nil
 	}
-	if err := s.reportSuccess(ctx, cfg, task, result); err != nil {
+	reportCtx, cancel := context.WithTimeout(context.Background(), printAgentReportTimeout)
+	s.mu.Lock()
+	s.status.CurrentStage = "reporting"
+	s.status.CurrentStageText = printAgentStageText("reporting")
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         "pull",
+		JobID:        task.ID,
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "reporting",
+		Status:       "running",
+		Message:      "正在回传打印成功结果",
+	})
+	s.mu.Unlock()
+	reportStarted := time.Now()
+	err = s.reportSuccess(reportCtx, cfg, task, result)
+	reportDuration := time.Since(reportStarted).Milliseconds()
+	cancel()
+	if err != nil {
 		s.setError(err)
 	}
 	s.pushHistory(PrintAgentJobRecord{
@@ -427,7 +733,41 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 	s.mu.Lock()
 	s.status.SuccessCount++
 	s.status.LastSuccessAt = time.Now()
-	s.status.LastError = ""
+	s.status.LastPrintDurationMS = printDuration
+	s.status.LastReportDurationMS = reportDuration
+	if err == nil {
+		s.status.LastError = ""
+		s.status.ConsecutiveFailures = 0
+		s.status.CurrentStage = "success"
+		s.status.CurrentStageText = printAgentStageText("success")
+	} else {
+		s.status.LastError = err.Error()
+		s.status.LastErrorAt = time.Now()
+		s.status.ConsecutiveFailures++
+		s.status.CurrentStage = "reporting"
+		s.status.CurrentStageText = printAgentStageText("reporting")
+	}
+	status := "ok"
+	message := "打印完成，已回传云端"
+	if err != nil {
+		status = "failed"
+		message = "打印已完成，但回传云端失败：" + err.Error()
+	}
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         "pull",
+		JobID:        task.ID,
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "success",
+		Status:       status,
+		Message:      message,
+		DurationMS:   printDuration,
+		Detail: map[string]any{
+			"report_duration_ms": reportDuration,
+			"report_error":       errorString(err),
+		},
+	})
 	s.mu.Unlock()
 	return true, nil
 }
@@ -448,13 +788,197 @@ func (s *PrintAgentService) pushHistory(item PrintAgentJobRecord) {
 	}
 }
 
+func (s *PrintAgentService) pushEvent(item PrintAgentEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushEventLocked(item)
+}
+
+func (s *PrintAgentService) pushEventLocked(item PrintAgentEvent) {
+	if item.Time.IsZero() {
+		item.Time = time.Now()
+	}
+	item.ModeText = printAgentModeText(item.Mode)
+	item.StageText = printAgentStageText(item.Stage)
+	item.StatusText = printAgentEventStatusText(item.Status)
+	if strings.TrimSpace(item.Recommendation) == "" {
+		item.Recommendation = printAgentRecommendation(item.Stage, item.Message)
+	}
+	s.events = append(s.events, item)
+	if len(s.events) > 200 {
+		s.events = s.events[len(s.events)-200:]
+	}
+}
+
+func printAgentModeText(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "pull":
+		return "云端拉取"
+	case "direct":
+		return "远程直连"
+	default:
+		return "本地打印"
+	}
+}
+
+func printAgentStageText(stage string) string {
+	switch strings.TrimSpace(stage) {
+	case "polling":
+		return "云端拉取中"
+	case "claimed":
+		return "已认领任务"
+	case "queued":
+		return "等待打印槽"
+	case "executing":
+		return "调用 BarTender"
+	case "reporting":
+		return "回传结果"
+	case "success":
+		return "打印完成"
+	case "failed":
+		return "打印失败"
+	case "skipped_old":
+		return "跳过旧任务"
+	case "skipped_expired":
+		return "跳过过期任务"
+	case "skipped_missing_created_at":
+		return "跳过无创建时间任务"
+	case "poll_error":
+		return "拉取失败"
+	case "no_job":
+		return "云端无任务"
+	case "direct_received":
+		return "收到直连请求"
+	default:
+		return "处理中"
+	}
+}
+
+func printAgentEventStatusText(status string) string {
+	switch strings.TrimSpace(status) {
+	case "running":
+		return "进行中"
+	case "ok":
+		return "正常"
+	case "failed":
+		return "失败"
+	case "waiting":
+		return "等待中"
+	case "skipped":
+		return "已跳过"
+	default:
+		return "记录"
+	}
+}
+
+func printAgentRecommendation(stage, message string) string {
+	msg := strings.ToLower(strings.TrimSpace(message))
+	switch {
+	case strings.Contains(msg, "跳过旧任务") || strings.Contains(msg, "跳过过期任务"):
+		return "如需打印该任务，请重新在 Quantix 创建新的打印请求，或临时关闭本机启动保护。"
+	case strings.Contains(msg, "template mapping not found"):
+		return "检查云打印配置里的模板编码和模板映射是否一致。"
+	case strings.Contains(msg, "template not found"):
+		return "检查本机 .btw 模板文件路径是否存在，路径需要在 Connector 所在电脑可访问。"
+	case strings.Contains(msg, "bartender executable not found"):
+		return "检查 BarTender 可执行文件路径，或在云打印页手动选择 BarTend.exe。"
+	case strings.Contains(msg, "printer"):
+		return "检查打印机名称、驱动、默认打印机和打印机在线状态。"
+	case strings.Contains(msg, "connection refused") || strings.Contains(msg, "timeout") || strings.Contains(msg, "no such host"):
+		return "检查 Quantix 服务地址、端口、网络连通性和代理 API Key。"
+	case stage == "poll_error":
+		return "优先检查远程 Quantix 服务是否可访问，以及 PRINT_AGENT_API_KEY 是否匹配。"
+	default:
+		return ""
+	}
+}
+
+func parseRemoteJobTime(raw json.RawMessage) (time.Time, bool) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return time.Time{}, false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return parseRemoteJobTimeText(s)
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if i, err := n.Int64(); err == nil {
+			if i > 1_000_000_000_000 {
+				return time.UnixMilli(i), true
+			}
+			if i > 0 {
+				return time.Unix(i, 0), true
+			}
+		}
+	}
+	return parseRemoteJobTimeText(text)
+}
+
+func parseRemoteJobTimeText(text string) (time.Time, bool) {
+	text = strings.Trim(strings.TrimSpace(text), `"`)
+	if text == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006/01/02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, text); err == nil {
+			return t, true
+		}
+		if t, err := time.ParseInLocation(layout, text, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 type remotePrintJob struct {
 	ID           int            `json:"id"`
 	JobCode      string         `json:"job_code"`
 	TemplateCode string         `json:"template_code"`
 	PrinterName  string         `json:"printer_name"`
 	Copies       int            `json:"copies"`
+	CreatedAt    time.Time      `json:"created_at"`
 	Payload      map[string]any `json:"payload"`
+}
+
+func (j *remotePrintJob) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID            int             `json:"id"`
+		JobCode       string          `json:"job_code"`
+		TemplateCode  string          `json:"template_code"`
+		PrinterName   string          `json:"printer_name"`
+		Copies        int             `json:"copies"`
+		Payload       map[string]any  `json:"payload"`
+		CreatedAt     json.RawMessage `json:"created_at"`
+		CreateTime    json.RawMessage `json:"create_time"`
+		CreatedAtAlt  json.RawMessage `json:"createdAt"`
+		CreateTimeAlt json.RawMessage `json:"createTime"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	j.ID = raw.ID
+	j.JobCode = raw.JobCode
+	j.TemplateCode = raw.TemplateCode
+	j.PrinterName = raw.PrinterName
+	j.Copies = raw.Copies
+	j.Payload = raw.Payload
+	for _, candidate := range []json.RawMessage{raw.CreatedAt, raw.CreateTime, raw.CreatedAtAlt, raw.CreateTimeAlt} {
+		if t, ok := parseRemoteJobTime(candidate); ok {
+			j.CreatedAt = t
+			break
+		}
+	}
+	return nil
 }
 
 func (s *PrintAgentService) claimNextJob(ctx context.Context, cfg config.PrintAgentSettings) (*remotePrintJob, error) {
@@ -557,6 +1081,44 @@ func isContextCanceledErr(err error) bool {
 	return strings.Contains(msg, "context canceled")
 }
 
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func boolPtrValue(v *bool, fallback bool) bool {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}
+
+func intPtrValue(v *int, fallback int) int {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}
+
+func cloneBoolPtr(v *bool, fallback bool) *bool {
+	out := boolPtrValue(v, fallback)
+	return &out
+}
+
+func cloneIntPtr(v *int, fallback int) *int {
+	out := intPtrValue(v, fallback)
+	return &out
+}
+
+func formatTimeForResult(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339Nano)
+}
+
 func (s *PrintAgentService) executeTask(task *remotePrintJob, cfg config.PrintAgentSettings) (map[string]any, error) {
 	templatePath := strings.TrimSpace(cfg.TemplateMappings[task.TemplateCode])
 	if templatePath == "" {
@@ -614,14 +1176,45 @@ func (s *PrintAgentService) executeTask(task *remotePrintJob, cfg config.PrintAg
 	return result, nil
 }
 
-func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remotePrintJob, cfg config.PrintAgentSettings) (map[string]any, error) {
+func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remotePrintJob, cfg config.PrintAgentSettings, mode string) (map[string]any, error) {
 	sem := s.currentExecSem(cfg)
+	queueStarted := time.Now()
+	s.mu.Lock()
+	s.status.CurrentStage = "queued"
+	s.status.CurrentStageText = printAgentStageText("queued")
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         mode,
+		JobID:        task.ID,
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "queued",
+		Status:       "waiting",
+		Message:      "等待本机打印并发槽",
+	})
+	s.mu.Unlock()
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	case <-ctx.Done():
 		return map[string]any{"job_code": task.JobCode}, ctx.Err()
 	}
+	waitDuration := time.Since(queueStarted).Milliseconds()
+	s.mu.Lock()
+	s.status.CurrentStage = "executing"
+	s.status.CurrentStageText = printAgentStageText("executing")
+	s.pushEventLocked(PrintAgentEvent{
+		Mode:         mode,
+		JobID:        task.ID,
+		JobCode:      task.JobCode,
+		TemplateCode: task.TemplateCode,
+		PrinterName:  task.PrinterName,
+		Stage:        "executing",
+		Status:       "running",
+		Message:      "开始调用 BarTender 执行打印",
+		DurationMS:   waitDuration,
+	})
+	s.mu.Unlock()
 	return s.executeTask(task, cfg)
 }
 
@@ -639,19 +1232,47 @@ func (s *PrintAgentService) currentExecSem(cfg config.PrintAgentSettings) chan s
 }
 
 func normalizeAgentCfg(cfg config.PrintAgentSettings) config.PrintAgentSettings {
-	return config.PrintAgentSettings{
-		Enabled:             cfg.Enabled,
-		ServerURL:           strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"),
-		AgentAPIKey:         strings.TrimSpace(cfg.AgentAPIKey),
-		ClientID:            strings.TrimSpace(cfg.ClientID),
-		JobType:             strings.TrimSpace(cfg.JobType),
-		DefaultPrinterName:  strings.TrimSpace(cfg.DefaultPrinterName),
-		BartenderExecutable: strings.TrimSpace(cfg.BartenderExecutable),
-		PollIntervalMS:      cfg.PollIntervalMS,
-		LongPollMS:          cfg.LongPollMS,
-		MaxConcurrentJobs:   cfg.MaxConcurrentJobs,
-		TemplateMappings:    cloneStringMap(cfg.TemplateMappings),
+	out := config.PrintAgentSettings{
+		Enabled:                cfg.Enabled,
+		ServerURL:              strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"),
+		AgentAPIKey:            strings.TrimSpace(cfg.AgentAPIKey),
+		ClientID:               strings.TrimSpace(cfg.ClientID),
+		JobType:                strings.TrimSpace(cfg.JobType),
+		DefaultPrinterName:     strings.TrimSpace(cfg.DefaultPrinterName),
+		BartenderExecutable:    strings.TrimSpace(cfg.BartenderExecutable),
+		PollIntervalMS:         cfg.PollIntervalMS,
+		LongPollMS:             cfg.LongPollMS,
+		MaxConcurrentJobs:      cfg.MaxConcurrentJobs,
+		SkipJobsBeforeStartup:  cloneBoolPtr(cfg.SkipJobsBeforeStartup, true),
+		MaxJobAgeMinutes:       cloneIntPtr(cfg.MaxJobAgeMinutes, 30),
+		MissingCreatedAtPolicy: strings.TrimSpace(cfg.MissingCreatedAtPolicy),
+		TemplateMappings:       cloneStringMap(cfg.TemplateMappings),
 	}
+	if out.PollIntervalMS <= 0 {
+		out.PollIntervalMS = 2000
+	}
+	if out.LongPollMS <= 0 {
+		out.LongPollMS = 15000
+	}
+	if out.MaxConcurrentJobs <= 0 {
+		out.MaxConcurrentJobs = 1
+	}
+	if out.MaxConcurrentJobs > 8 {
+		out.MaxConcurrentJobs = 8
+	}
+	maxAge := intPtrValue(out.MaxJobAgeMinutes, 30)
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	if maxAge > 1440 {
+		maxAge = 1440
+	}
+	out.MaxJobAgeMinutes = &maxAge
+	out.MissingCreatedAtPolicy = strings.ToLower(strings.TrimSpace(out.MissingCreatedAtPolicy))
+	if out.MissingCreatedAtPolicy != "skip" {
+		out.MissingCreatedAtPolicy = "print"
+	}
+	return out
 }
 
 func clonePrintAgentConfig(cfg config.PrintAgentSettings) config.PrintAgentSettings {

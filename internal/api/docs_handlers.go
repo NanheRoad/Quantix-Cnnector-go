@@ -19,6 +19,10 @@ func (s *Server) openapi(c *gin.Context) {
 			"/health": gin.H{
 				"get": gin.H{"summary": "Health probe with runtime and latency metrics"},
 			},
+			"/api/workstation": gin.H{
+				"get": gin.H{"summary": "Get connector workstation identity"},
+				"put": gin.H{"summary": "Update connector workstation identity"},
+			},
 			"/ws": gin.H{
 				"get": gin.H{"summary": "WebSocket realtime stream (api_key query required)"},
 			},
@@ -47,6 +51,7 @@ func (s *Server) openapi(c *gin.Context) {
 			"/api/serial-debug/send":                     gin.H{"post": gin.H{}},
 			"/api/serial-debug/read":                     gin.H{"get": gin.H{}},
 			"/api/serial-debug/logs":                     gin.H{"get": gin.H{}},
+			"/api/print-agent/events":                    gin.H{"get": gin.H{"summary": "Chinese cloud print event timeline"}},
 			"/api/remote-print/jobs":                     gin.H{"post": gin.H{"summary": "Direct remote print job"}},
 		},
 	})

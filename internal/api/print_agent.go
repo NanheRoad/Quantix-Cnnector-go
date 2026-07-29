@@ -18,6 +18,7 @@ func (s *Server) registerPrintAgentRoutes(rg *gin.RouterGroup) {
 	r.GET("/bartender-candidates", s.printAgentBarTenderCandidates)
 	r.PUT("/config", s.updatePrintAgentConfig)
 	r.GET("/jobs", s.printAgentJobs)
+	r.GET("/events", s.printAgentEvents)
 	r.POST("/poll-once", s.printAgentPollOnce)
 }
 
@@ -69,6 +70,14 @@ func (s *Server) printAgentJobs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": s.printAgent.Jobs(50)})
+}
+
+func (s *Server) printAgentEvents(c *gin.Context) {
+	if s.printAgent == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "print agent unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": s.printAgent.Events(30)})
 }
 
 func (s *Server) printAgentPollOnce(c *gin.Context) {

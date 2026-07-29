@@ -15,19 +15,23 @@ import (
 )
 
 type Server struct {
-	cfg         config.Settings
-	db          *gorm.DB
-	manager     *service.DeviceManager
-	serialDebug *service.SerialDebugService
-	printAgent  *service.PrintAgentService
-	webFS       fs.FS
-	staticFS    http.FileSystem
-	apiKey      atomic.Value
+	cfg             config.Settings
+	db              *gorm.DB
+	manager         *service.DeviceManager
+	serialDebug     *service.SerialDebugService
+	printAgent      *service.PrintAgentService
+	webFS           fs.FS
+	staticFS        http.FileSystem
+	apiKey          atomic.Value
+	workstationCode atomic.Value
+	workstationName atomic.Value
 }
 
 func NewServer(cfg config.Settings, db *gorm.DB, manager *service.DeviceManager, serialDebug *service.SerialDebugService, printAgent *service.PrintAgentService) *Server {
 	s := &Server{cfg: cfg, db: db, manager: manager, serialDebug: serialDebug, printAgent: printAgent}
 	s.apiKey.Store(strings.TrimSpace(cfg.APIKey))
+	s.workstationCode.Store(config.NormalizeWorkstationCode(cfg.WorkstationCode))
+	s.workstationName.Store(config.NormalizeWorkstationName(cfg.WorkstationName))
 	webFS, err := webembed.WebFS()
 	if err == nil {
 		s.webFS = webFS
@@ -43,7 +47,11 @@ func (s *Server) Router() *gin.Engine {
 	r.Use(gin.Recovery())
 	r.Use(corsMiddleware())
 	r.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, s.manager.HealthSnapshot())
+		health := s.manager.HealthSnapshot()
+		health["connector_contract_version"] = connectorContractVersion
+		health["workstation_code"] = s.CurrentWorkstationCode()
+		health["workstation_name"] = s.CurrentWorkstationName()
+		c.JSON(http.StatusOK, health)
 	})
 	r.GET("/", s.serveIndex)
 	if s.staticFS != nil {
@@ -63,6 +71,7 @@ func (s *Server) Router() *gin.Engine {
 	s.registerSerialDebugRoutes(protected)
 	s.registerPrintAgentRoutes(protected)
 	s.registerRemotePrintRoutes(protected)
+	s.registerWorkstationRoutes(protected)
 	s.registerLocalFileRoutes(protected)
 	return r
 }
@@ -86,6 +95,29 @@ func (s *Server) CurrentAPIKey() string {
 
 func (s *Server) SetAPIKey(v string) {
 	s.apiKey.Store(strings.TrimSpace(v))
+}
+
+func (s *Server) CurrentWorkstationCode() string {
+	if raw := s.workstationCode.Load(); raw != nil {
+		if v, ok := raw.(string); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func (s *Server) CurrentWorkstationName() string {
+	if raw := s.workstationName.Load(); raw != nil {
+		if v, ok := raw.(string); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func (s *Server) SetWorkstation(code, name string) {
+	s.workstationCode.Store(config.NormalizeWorkstationCode(code))
+	s.workstationName.Store(config.NormalizeWorkstationName(name))
 }
 
 func (s *Server) requireAPIKey() gin.HandlerFunc {

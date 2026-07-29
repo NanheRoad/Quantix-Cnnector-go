@@ -20,6 +20,7 @@
     <button class="tab-btn" data-tab="protocols">协议模板</button>
     <button class="tab-btn" data-tab="print-agent">云打印</button>
     <button class="tab-btn" data-tab="serial-debug">串口调试</button>
+    <button class="tab-btn" data-tab="settings">设置</button>
   </div>
 </header>
 
@@ -29,9 +30,31 @@
       <h3>实时看板</h3>
       <small id="ws-status"></small>
       <div id="dashboard-error" class="err"></div>
+      <div id="dashboard-workstation" class="workstation-status"></div>
       <div id="dashboard-metrics" class="diag"></div>
     </div>
     <div id="dashboard-cards" class="cards"></div>
+  </section>
+
+  <section class="page" id="page-settings">
+    <div class="panel">
+      <h3>称量工位</h3>
+      <div class="muted-box">工位代码用于 Quantix 确定当前 workspace 所属生产区域，与计量器具编号无关。</div>
+      <div class="grid-2">
+        <div>
+          <label for="workstation-code">工位代码（必填）</label>
+          <input id="workstation-code" class="mono" maxlength="64" placeholder="WS-B-WEIGH-01" autocomplete="off" />
+        </div>
+        <div>
+          <label for="workstation-name">工位名称（选填）</label>
+          <input id="workstation-name" maxlength="64" placeholder="B线称量一" autocomplete="off" />
+        </div>
+      </div>
+      <div class="row">
+        <button id="workstation-save" class="btn-pri">保存工位配置</button>
+        <span id="workstation-result"></span>
+      </div>
+    </div>
   </section>
 
   <section class="page" id="page-devices">
@@ -86,7 +109,8 @@
       <label>参数(JSON)</label><textarea id="control-params" rows="5">{}</textarea>
       <div class="row">
         <button id="control-tare" class="btn-sec">去皮</button>
-        <button id="control-zero" class="btn-sec">清零</button>
+        <button id="control-zero" class="btn-sec">归零</button>
+        <button id="control-clear-tare" class="btn-sec">清皮(TAC)</button>
         <button id="control-run" class="btn-pri">执行</button>
       </div>
       <div id="control-result"></div>
@@ -193,6 +217,9 @@
         <div><label>客户端 ID</label><input id="print-agent-client-id" placeholder="例如 TSC-CLIENT-01" /></div>
         <div><label>任务类型</label><select id="print-agent-job-type"><option value="bartender">BarTender</option></select></div>
         <div><label>轮询间隔(ms)</label><input id="print-agent-poll-interval" type="number" value="2000" /></div>
+        <div><label>跳过启动前任务</label><select id="print-agent-skip-before-startup"><option value="true">开启：不打印历史任务</option><option value="false">关闭：允许打印历史任务</option></select></div>
+        <div><label>最大任务年龄(分钟)</label><input id="print-agent-max-job-age" type="number" value="30" min="0" max="1440" /></div>
+        <div><label>无创建时间任务</label><select id="print-agent-missing-created-at-policy"><option value="print">正常打印</option><option value="skip">跳过不打印</option></select></div>
         <div><label>默认打印机名称</label><input id="print-agent-default-printer" placeholder="Bar Code Printer T-4503E" /></div>
         <div>
           <label>BarTender 可执行文件</label>
@@ -213,7 +240,7 @@
           </div>
         </div>
       </div>
-      <div class="muted-box">模板文件和 BarTender 可执行文件都在本机连接器里选择。Quantix 服务端只下发模板编码和打印数据，不保存客户端文件路径。标签字段建议：品名、规格、批号、净重、皮重、毛重、存放人、存放时间、储存条件、barcode。</div>
+      <div class="muted-box">模板文件和 BarTender 可执行文件都在本机连接器里选择。Quantix 服务端只下发模板编码和打印数据，不保存客户端文件路径。启动保护会在本机拦截旧任务：命中后不会调用 BarTender，只会向 Quantix 回报失败并说明“已跳过未打印”。</div>
       <label>模板映射(JSON)</label>
       <textarea id="print-agent-template-mappings" rows="6">{"material_label_v1":"D:/Code/Quantix/文档1.btw"}</textarea>
       <div class="row">
@@ -278,6 +305,10 @@
         <span id="remote-print-result"></span>
       </div>
       <pre id="remote-print-response">暂无直连测试结果</pre>
+    </div>
+    <div class="panel">
+      <h3>任务流水</h3>
+      <div id="print-agent-events"></div>
     </div>
     <div class="panel">
       <h3>最近打印任务</h3>
