@@ -1,6 +1,6 @@
 # 远程直连打印对接文档
 
-更新时间：2026-05-13
+更新时间：2026-12-11
 
 本文档说明远程系统如何直接调用本地 Quantix Connector 执行 BarTender 打印。
 
@@ -90,11 +90,31 @@ http://192.168.1.50:8000/api/remote-print/jobs
 | 字段 | 必填 | 说明 |
 |---|---:|---|
 | `job_code` | 否 | 业务任务编号。为空时 Connector 自动生成 `DIRECT-...` |
-| `job_type` | 否 | 当前支持 `bartender`。为空时使用云打印配置里的任务类型 |
+| `job_type` | 否 | 单张用 `bartender`，批量用 `bartender_batch_v1`。为空时使用云打印配置里的任务类型 |
 | `template_code` | 是 | 模板编码，必须存在于本地 `template_mappings` |
 | `printer_name` | 否 | 打印机名称。为空时使用默认打印机 |
-| `copies` | 否 | 打印份数，`<=0` 时按 `1` 处理 |
-| `payload` | 否 | 打印数据，键名会映射到 BarTender NamedSubString |
+| `copies` | 否 | 每条标签的打印份数，`<=0` 时按 `1` 处理 |
+| `payload` | 否 | 单张传字段对象，批量传 `labels` 数组。字段名映射到 BarTender NamedSubString |
+
+### 4.1 批量打印
+
+在「云打印」页的直连测试区选择「批量打印」。页面填入 `TEST-001` 到 `TEST-010`，可修改 JSON 后提交。测试会实际出纸，提交结果显示标签条数、每条份数和 BarTender 调用耗时。按包装码核对出纸顺序，并记录首张和整批出纸耗时。
+
+```json
+{
+  "job_type": "bartender_batch_v1",
+  "template_code": "material_label_v1",
+  "copies": 1,
+  "payload": {
+    "labels": [
+      {"sequence": 1, "named_data": {"品名": "测试物料 001", "barcode": "TEST-001"}},
+      {"sequence": 2, "named_data": {"品名": "测试物料 002", "barcode": "TEST-002"}}
+    ]
+  }
+}
+```
+
+`sequence` 从 1 连续递增，`named_data` 的值均为字符串。每批共用一套模板、打印机和每条份数。直连和云端任务使用同一执行逻辑，将多条 BarTender 打印指令按序写入一份 BTXML，并调用一次 BarTender。执行中断后按包装码核对已出纸标签，再逐张补打。
 
 ## 5. cURL 示例
 
@@ -118,13 +138,15 @@ curl -X POST "http://192.168.1.50:8000/api/remote-print/jobs" \
 
 ## 6. 响应
 
-### 6.1 打印成功
+### 6.1 已提交打印
+
+`success` 表示 BarTender 命令成功退出。实际出纸以设备为准。
 
 ```json
 {
   "ok": true,
   "status": "success",
-  "message": "print completed",
+  "message": "print submitted",
   "job": {
     "time": "2026-05-13T10:00:00Z",
     "job_id": 0,
@@ -132,11 +154,13 @@ curl -X POST "http://192.168.1.50:8000/api/remote-print/jobs" \
     "template_code": "material_label_v1",
     "printer_name": "",
     "status": "success",
-    "message": "print completed",
+    "message": "print submitted",
     "result": {
       "template_path": "D:\\labels\\material_label_v1.btw",
       "printer_name": "",
       "copies": 1,
+      "label_count": 1,
+      "bartender_duration_ms": 750,
       "bartender_exe": "C:\\Program Files\\Seagull\\BarTender 2022\\BarTend.exe",
       "output": ""
     }
@@ -183,7 +207,7 @@ API Key 错误返回 HTTP `401`：
 
 ## 7. 并发与队列
 
-远程直连打印和云端拉取打印共用 `max_concurrent_jobs` 限制。
+远程直连打印和云端拉取打印共用 `max_concurrent_jobs` 限制。指定同一打印机名称的任务串行提交。
 
 默认建议：
 

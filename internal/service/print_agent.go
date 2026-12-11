@@ -28,6 +28,8 @@ var defaultBarTenderExecutableCandidates = []string{
 }
 
 const (
+	BatchPrintJobType         = "bartender_batch_v1"
+	printAgentBatchTimeout    = 2 * time.Minute
 	printAgentReportTimeout   = 30 * time.Second
 	printAgentMaxEventRecords = 120
 )
@@ -117,17 +119,24 @@ type DirectPrintJob struct {
 	Payload      map[string]any `json:"payload"`
 }
 
+type printerSubmission struct {
+	slot  chan struct{}
+	users int
+}
+
 type PrintAgentService struct {
-	mu      sync.Mutex
-	cfg     config.PrintAgentSettings
-	status  PrintAgentStatus
-	history []PrintAgentJobRecord
-	events  []PrintAgentEvent
-	started time.Time
-	cancel  context.CancelFunc
-	done    chan struct{}
-	client  *http.Client
-	execSem chan struct{}
+	mu                 sync.Mutex
+	pollMu             sync.Mutex
+	printerSubmissions map[string]*printerSubmission
+	cfg                config.PrintAgentSettings
+	status             PrintAgentStatus
+	history            []PrintAgentJobRecord
+	events             []PrintAgentEvent
+	started            time.Time
+	cancel             context.CancelFunc
+	done               chan struct{}
+	client             *http.Client
+	execSem            chan struct{}
 }
 
 func NewPrintAgentService(cfg config.PrintAgentSettings) *PrintAgentService {
@@ -318,7 +327,8 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 	if jobType == "" {
 		jobType = "bartender"
 	}
-	if !strings.EqualFold(jobType, "bartender") {
+	jobType = strings.ToLower(jobType)
+	if jobType != "bartender" && jobType != BatchPrintJobType {
 		return PrintAgentJobRecord{}, fmt.Errorf("unsupported job_type: %s", jobType)
 	}
 	jobCode := strings.TrimSpace(req.JobCode)
@@ -330,6 +340,7 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 		payload = map[string]any{}
 	}
 	task := &remotePrintJob{
+		JobType:      jobType,
 		JobCode:      jobCode,
 		TemplateCode: strings.TrimSpace(req.TemplateCode),
 		PrinterName:  strings.TrimSpace(req.PrinterName),
@@ -402,7 +413,7 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 		return record, execErr
 	}
 	record.Status = "success"
-	record.Message = "print completed"
+	record.Message = "print submitted"
 	s.pushHistory(record)
 	s.mu.Lock()
 	s.status.SuccessCount++
@@ -519,6 +530,11 @@ func (s *PrintAgentService) shouldSkipPulledTask(task *remotePrintJob, cfg confi
 }
 
 func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentSettings) (bool, error) {
+	// The manual poll button and background poller share one FIFO consumer.
+	if !s.pollMu.TryLock() {
+		return false, nil
+	}
+	defer s.pollMu.Unlock()
 	pollStarted := time.Now()
 	s.mu.Lock()
 	s.status.LastPollAt = pollStarted
@@ -941,6 +957,7 @@ func parseRemoteJobTimeText(text string) (time.Time, bool) {
 }
 
 type remotePrintJob struct {
+	JobType      string         `json:"job_type"`
 	ID           int            `json:"id"`
 	JobCode      string         `json:"job_code"`
 	TemplateCode string         `json:"template_code"`
@@ -952,6 +969,7 @@ type remotePrintJob struct {
 
 func (j *remotePrintJob) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		JobType       string          `json:"job_type"`
 		ID            int             `json:"id"`
 		JobCode       string          `json:"job_code"`
 		TemplateCode  string          `json:"template_code"`
@@ -966,6 +984,7 @@ func (j *remotePrintJob) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	j.JobType = raw.JobType
 	j.ID = raw.ID
 	j.JobCode = raw.JobCode
 	j.TemplateCode = raw.TemplateCode
@@ -986,6 +1005,9 @@ func (s *PrintAgentService) claimNextJob(ctx context.Context, cfg config.PrintAg
 		"client_id": cfg.ClientID,
 		"job_type":  cfg.JobType,
 	}
+	if cfg.JobType == "bartender" {
+		body["accept_batch_v1"] = true
+	}
 	if cfg.LongPollMS > 0 {
 		body["wait_ms"] = cfg.LongPollMS
 	}
@@ -998,26 +1020,57 @@ func (s *PrintAgentService) claimNextJob(ctx context.Context, cfg config.PrintAg
 		return nil, err
 	}
 	if !resp.Success {
-		return nil, fmt.Errorf(resp.Message)
+		return nil, errors.New(resp.Message)
 	}
 	return resp.Data, nil
 }
 
 func (s *PrintAgentService) reportSuccess(ctx context.Context, cfg config.PrintAgentSettings, task *remotePrintJob, result map[string]any) error {
-	var resp map[string]any
-	return s.doJSON(ctx, cfg, http.MethodPost, fmt.Sprintf("%s/api/print-jobs/%d/success", cfg.ServerURL, task.ID), map[string]any{
+	return s.reportJobResult(ctx, cfg, task, "success", map[string]any{
 		"client_id": cfg.ClientID,
 		"result":    result,
-	}, &resp)
+	})
 }
 
 func (s *PrintAgentService) reportFailed(ctx context.Context, cfg config.PrintAgentSettings, task *remotePrintJob, message string, result map[string]any) error {
-	var resp map[string]any
-	return s.doJSON(ctx, cfg, http.MethodPost, fmt.Sprintf("%s/api/print-jobs/%d/failed", cfg.ServerURL, task.ID), map[string]any{
+	return s.reportJobResult(ctx, cfg, task, "failed", map[string]any{
 		"client_id":     cfg.ClientID,
 		"error_message": message,
 		"result":        result,
-	}, &resp)
+	})
+}
+
+func (s *PrintAgentService) reportJobResult(ctx context.Context, cfg config.PrintAgentSettings, task *remotePrintJob, status string, body map[string]any) error {
+	endpoint := fmt.Sprintf("%s/api/print-jobs/%d/%s", cfg.ServerURL, task.ID, status)
+	if task.JobType != BatchPrintJobType {
+		return s.doJSON(ctx, cfg, http.MethodPost, endpoint, body, nil)
+	}
+	report := func() error {
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var resp struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		if err := s.doJSON(attemptCtx, cfg, http.MethodPost, endpoint, body, &resp); err != nil {
+			return err
+		}
+		if !resp.Success {
+			return fmt.Errorf("Quantix 未确认打印结果: %s", resp.Message)
+		}
+		return nil
+	}
+	err := report()
+	if err == nil {
+		return nil
+	}
+	// The printer may already have received the batch.
+	select {
+	case <-ctx.Done():
+		return err
+	case <-time.After(500 * time.Millisecond):
+		return report()
+	}
 }
 
 func (s *PrintAgentService) doJSON(ctx context.Context, cfg config.PrintAgentSettings, method, url string, payload any, out any) error {
@@ -1119,7 +1172,7 @@ func formatTimeForResult(t time.Time) string {
 	return t.Format(time.RFC3339Nano)
 }
 
-func (s *PrintAgentService) executeTask(task *remotePrintJob, cfg config.PrintAgentSettings) (map[string]any, error) {
+func (s *PrintAgentService) executeTask(ctx context.Context, task *remotePrintJob, cfg config.PrintAgentSettings, printerName string) (map[string]any, error) {
 	templatePath := strings.TrimSpace(cfg.TemplateMappings[task.TemplateCode])
 	if templatePath == "" {
 		return map[string]any{"template_code": task.TemplateCode}, fmt.Errorf("template mapping not found: %s", task.TemplateCode)
@@ -1139,11 +1192,13 @@ func (s *PrintAgentService) executeTask(task *remotePrintJob, cfg config.PrintAg
 	if copies <= 0 {
 		copies = 1
 	}
-	printerName := strings.TrimSpace(task.PrinterName)
-	if printerName == "" {
-		printerName = cfg.DefaultPrinterName
+	var xmlContent string
+	labelCount := 1
+	if task.JobType == BatchPrintJobType {
+		xmlContent, labelCount, err = buildBatchBTXML(templatePath, printerName, copies, task.JobCode, task.Payload)
+	} else {
+		xmlContent, err = buildBTXML(templatePath, printerName, copies, task.JobCode, task.Payload)
 	}
-	xmlContent, err := buildBTXML(templatePath, printerName, copies, task.JobCode, task.Payload)
 	if err != nil {
 		return map[string]any{"template_path": templatePath}, err
 	}
@@ -1152,32 +1207,42 @@ func (s *PrintAgentService) executeTask(task *remotePrintJob, cfg config.PrintAg
 		return map[string]any{"template_path": templatePath}, err
 	}
 	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
 	if _, err := tempFile.WriteString(xmlContent); err != nil {
 		_ = tempFile.Close()
 		return map[string]any{"template_path": templatePath}, err
 	}
 	_ = tempFile.Close()
-	defer os.Remove(tempPath)
 
 	cmd := exec.Command(exePath, "/XMLScript="+tempPath, "/X")
+	if task.JobType == BatchPrintJobType {
+		batchCtx, cancel := context.WithTimeout(ctx, printAgentBatchTimeout)
+		defer cancel()
+		cmd = exec.CommandContext(batchCtx, exePath, "/XMLScript="+tempPath, "/X")
+	}
+	started := time.Now()
 	output, err := cmd.CombinedOutput()
 	result := map[string]any{
-		"template_path": templatePath,
-		"printer_name":  printerName,
-		"copies":        copies,
-		"btxml_file":    tempPath,
-		"bartender_exe": exePath,
-		"output":        strings.TrimSpace(string(output)),
+		"template_path":         templatePath,
+		"bartender_duration_ms": time.Since(started).Milliseconds(),
+		"printer_name":          printerName,
+		"copies":                copies,
+		"label_count":           labelCount,
+		"btxml_file":            tempPath,
+		"bartender_exe":         exePath,
+		"output":                strings.TrimSpace(string(output)),
 	}
 	if err != nil {
 		result["exec_error"] = err.Error()
+		if task.JobType == BatchPrintJobType {
+			return result, fmt.Errorf("批量打印未确认，请核对已出纸标签后再补打: %w", err)
+		}
 		return result, fmt.Errorf("bartender execute failed: %w", err)
 	}
 	return result, nil
 }
 
 func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remotePrintJob, cfg config.PrintAgentSettings, mode string) (map[string]any, error) {
-	sem := s.currentExecSem(cfg)
 	queueStarted := time.Now()
 	s.mu.Lock()
 	s.status.CurrentStage = "queued"
@@ -1193,6 +1258,16 @@ func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remote
 		Message:      "等待本机打印并发槽",
 	})
 	s.mu.Unlock()
+	printerName := strings.TrimSpace(task.PrinterName)
+	if printerName == "" {
+		printerName = cfg.DefaultPrinterName
+	}
+	release, err := s.acquirePrinter(ctx, printerName)
+	if err != nil {
+		return map[string]any{"job_code": task.JobCode}, err
+	}
+	defer release()
+	sem := s.currentExecSem(cfg)
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
@@ -1215,7 +1290,42 @@ func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remote
 		DurationMS:   waitDuration,
 	})
 	s.mu.Unlock()
-	return s.executeTask(task, cfg)
+	return s.executeTask(ctx, task, cfg, printerName)
+}
+
+// Only one process at a time submits work to a given printer, including direct tests.
+func (s *PrintAgentService) acquirePrinter(ctx context.Context, name string) (func(), error) {
+	key := strings.ToLower(name)
+	s.mu.Lock()
+	if s.printerSubmissions == nil {
+		s.printerSubmissions = make(map[string]*printerSubmission)
+	}
+	entry := s.printerSubmissions[key]
+	if entry == nil {
+		entry = &printerSubmission{slot: make(chan struct{}, 1)}
+		s.printerSubmissions[key] = entry
+	}
+	entry.users++
+	s.mu.Unlock()
+
+	drop := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		entry.users--
+		if entry.users == 0 {
+			delete(s.printerSubmissions, key)
+		}
+	}
+	select {
+	case entry.slot <- struct{}{}:
+		return func() {
+			<-entry.slot
+			drop()
+		}, nil
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
+	}
 }
 
 func (s *PrintAgentService) currentExecSem(cfg config.PrintAgentSettings) chan struct{} {
@@ -1309,8 +1419,46 @@ func resolveBarTenderExecutable(explicit string) (string, error) {
 
 func buildBTXML(templatePath, printerName string, copies int, jobCode string, payload map[string]any) (string, error) {
 	var b strings.Builder
+	writeBTXMLHeader(&b)
+	writeBTXMLCommand(&b, templatePath, printerName, copies, jobCode, payload)
+	b.WriteString("</XMLScript>\n")
+	return b.String(), nil
+}
+
+func buildBatchBTXML(templatePath, printerName string, copies int, jobCode string, payload map[string]any) (string, int, error) {
+	raw, ok := payload["labels"].([]any)
+	if !ok || len(raw) == 0 {
+		return "", 0, errors.New("payload.labels 必须是非空数组")
+	}
+	var b strings.Builder
+	writeBTXMLHeader(&b)
+	for i, entry := range raw {
+		label, _ := entry.(map[string]any)
+		sequence, _ := label["sequence"].(float64)
+		if sequence != float64(i+1) {
+			return "", 0, fmt.Errorf("第 %d 条标签的 sequence 必须为 %d", i+1, i+1)
+		}
+		namedData, _ := label["named_data"].(map[string]any)
+		if len(namedData) == 0 {
+			return "", 0, fmt.Errorf("第 %d 条标签的 named_data 必须是非空对象", i+1)
+		}
+		for name, value := range namedData {
+			if _, ok := value.(string); !ok || strings.TrimSpace(name) == "" {
+				return "", 0, fmt.Errorf("第 %d 条标签的 named_data 必须由非空字段名和字符串值组成", i+1)
+			}
+		}
+		writeBTXMLCommand(&b, templatePath, printerName, copies, fmt.Sprintf("%s-%04d", jobCode, i+1), namedData)
+	}
+	b.WriteString("</XMLScript>\n")
+	return b.String(), len(raw), nil
+}
+
+func writeBTXMLHeader(b *strings.Builder) {
 	b.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
 	b.WriteString("<XMLScript Version=\"2.0\">\n")
+}
+
+func writeBTXMLCommand(b *strings.Builder, templatePath, printerName string, copies int, jobCode string, payload map[string]any) {
 	b.WriteString("  <Command Name=\"")
 	b.WriteString(xmlEscape(jobCode))
 	b.WriteString("\">\n")
@@ -1340,8 +1488,6 @@ func buildBTXML(templatePath, printerName string, copies int, jobCode string, pa
 	}
 	b.WriteString("    </Print>\n")
 	b.WriteString("  </Command>\n")
-	b.WriteString("</XMLScript>\n")
-	return b.String(), nil
 }
 
 func xmlEscape(v string) string {

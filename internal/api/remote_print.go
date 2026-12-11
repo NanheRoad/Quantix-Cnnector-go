@@ -25,7 +25,10 @@ func (s *Server) remotePrintJob(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
+	const printTimeout = 2 * time.Minute
+	// The normal server write timeout is shorter than a synchronous print request.
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(printTimeout + 5*time.Second))
+	ctx, cancel := context.WithTimeout(c.Request.Context(), printTimeout)
 	defer cancel()
 	record, err := s.printAgent.ExecuteDirectJob(ctx, req)
 	if err != nil && record.JobCode == "" {

@@ -292,7 +292,15 @@
         <div><label>份数</label><input id="remote-print-copies" type="number" value="1" min="1" /></div>
       </div>
       <div><label>打印机名称</label><input id="remote-print-printer-name" placeholder="留空使用默认打印机" /></div>
-      <label>直连测试 Payload(JSON)</label>
+      <div>
+        <label for="remote-print-mode">测试模式</label>
+        <select id="remote-print-mode">
+          <option value="bartender">单张打印</option>
+          <option value="bartender_batch_v1">批量打印</option>
+        </select>
+      </div>
+      <p id="remote-print-mode-hint" class="muted-box">提交后会使用所选打印机实际出纸。</p>
+      <label for="remote-print-payload">直连测试 Payload(JSON)</label>
       <textarea id="remote-print-payload" rows="7">{
   "品名": "阿莫西林",
   "批号": "20260407001",

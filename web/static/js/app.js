@@ -1496,29 +1496,46 @@ function applyTemplateMapping() {
 }
 
 function fillRemotePrintExample() {
-  const templateCode = el('print-agent-template-code').value.trim() || 'material_label_v1';
-  el('remote-print-template-code').value = templateCode;
-  el('remote-print-job-code').value = `DIRECT-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}`;
-  el('remote-print-copies').value = 1;
-  el('remote-print-printer-name').value = el('print-agent-default-printer').value.trim();
-  el('remote-print-payload').value = pretty({
-    品名: '阿莫西林',
-    批号: '20260407001',
-    barcode: 'MAT00120260407001',
-  });
+  if (!el('remote-print-template-code').value.trim()) {
+    el('remote-print-template-code').value = el('print-agent-template-code').value.trim() || 'material_label_v1';
+  }
+  const label = {
+    品名: '测试物料',
+    规格: '1kg/袋',
+    批号: 'TEST-001',
+    净重: '1.000kg',
+    皮重: '',
+    毛重: '',
+    存放人: '打印测试',
+    存放时间: '',
+    储存条件: '',
+    barcode: 'TEST-001',
+  };
+  const batch = el('remote-print-mode').value === 'bartender_batch_v1';
+  el('remote-print-payload').value = pretty(batch ? {
+    labels: Array.from({ length: 10 }, (_, i) => {
+      const number = String(i + 1).padStart(3, '0');
+      return {
+        sequence: i + 1,
+        named_data: { ...label, 品名: `测试物料 ${number}`, barcode: `TEST-${number}` },
+      };
+    }),
+  } : label);
   el('remote-print-result').textContent = '';
   el('remote-print-response').textContent = '暂无直连测试结果';
   renderRemotePrintGuide();
 }
 
-function remotePrintPayloadFromInputs() {
+function remotePrintPayloadFromInputs({ strict = false } = {}) {
   return {
     job_code: el('remote-print-job-code').value.trim(),
-    job_type: 'bartender',
+    job_type: el('remote-print-mode').value,
     template_code: el('remote-print-template-code').value.trim(),
     printer_name: el('remote-print-printer-name').value.trim(),
     copies: Number(el('remote-print-copies').value || 1),
-    payload: safeParseJSON(el('remote-print-payload').value, {}),
+    payload: strict
+      ? parseJSONOrThrow(el('remote-print-payload').value, '直连测试 Payload')
+      : safeParseJSON(el('remote-print-payload').value, {}),
   };
 }
 
@@ -1570,27 +1587,35 @@ async function copyRemotePrintExample() {
 }
 
 async function submitRemotePrintJob() {
+  const button = el('remote-print-submit');
+  const resultNode = el('remote-print-result');
+  button.disabled = true;
+  resultNode.className = '';
+  resultNode.textContent = '正在提交打印…';
+  el('remote-print-response').textContent = '等待打印结果';
   try {
-    const payload = {
-      job_code: el('remote-print-job-code').value.trim(),
-      job_type: 'bartender',
-      template_code: el('remote-print-template-code').value.trim(),
-      printer_name: el('remote-print-printer-name').value.trim(),
-      copies: Number(el('remote-print-copies').value || 1),
-      payload: parseJSONOrThrow(el('remote-print-payload').value, '直连测试 Payload'),
-    };
+    const payload = remotePrintPayloadFromInputs({ strict: true });
     const result = await api('/api/remote-print/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    el('remote-print-result').className = result.ok ? 'ok' : 'err';
-    el('remote-print-result').textContent = result.ok ? '直连打印成功' : `直连打印失败: ${result.message || '-'}`;
+    const labelCount = result.job?.result?.label_count || 1;
+    const copies = result.job?.result?.copies || 1;
+    const durationMS = result.job?.result?.bartender_duration_ms;
+    const duration = Number.isFinite(durationMS) ? ` · BarTender 用时 ${(durationMS / 1000).toFixed(2)} 秒` : '';
+    resultNode.className = result.ok ? 'ok' : 'err';
+    resultNode.textContent = result.ok
+      ? `已提交 ${labelCount} 条标签，每条 ${copies} 份${duration}`
+      : `直连打印失败：${result.message || '-'}`;
     el('remote-print-response').textContent = pretty(result);
     await refreshPrintAgent(true);
   } catch (e) {
-    el('remote-print-result').className = 'err';
-    el('remote-print-result').textContent = `提交失败: ${e.message}`;
+    resultNode.className = 'err';
+    resultNode.textContent = `提交失败：${e.message}`;
+    el('remote-print-response').textContent = '暂无直连测试结果';
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1832,6 +1857,14 @@ function bindEvents() {
   el('print-agent-template-apply').addEventListener('click', applyTemplateMapping);
   el('remote-print-submit').addEventListener('click', submitRemotePrintJob);
   el('remote-print-fill-example').addEventListener('click', fillRemotePrintExample);
+  el('remote-print-mode').addEventListener('change', () => {
+    const batch = el('remote-print-mode').value === 'bartender_batch_v1';
+    el('remote-print-mode-hint').textContent = batch
+      ? '提交后会实际出纸。示例包含 10 条不同包装码，请按 001–010 核对出纸顺序。份数按每条标签计算。'
+      : '提交后会使用所选打印机实际出纸。';
+    el('remote-print-fill-example').textContent = batch ? '填入 10 条示例' : '填入示例';
+    fillRemotePrintExample();
+  });
   el('remote-print-copy-url').addEventListener('click', copyRemotePrintURL);
   el('remote-print-copy-example').addEventListener('click', copyRemotePrintExample);
   [
