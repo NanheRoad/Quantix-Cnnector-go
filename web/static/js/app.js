@@ -1359,7 +1359,7 @@ function renderPrintAgentJobs(items) {
       <td>${escapeHTML(item.job_code || item.job_id || '-')}</td>
       <td>${escapeHTML(item.template_code || '-')}</td>
       <td>${escapeHTML(item.printer_name || '-')}</td>
-      <td>${escapeHTML(item.status === 'success' ? '成功' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '已跳过' : item.status || '-')}</td>
+      <td>${escapeHTML(item.status === 'success' ? '已提交' : item.status === 'sync_pending' ? '待同步' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '已跳过' : item.status || '-')}</td>
       <td>${escapeHTML(item.message || '-')}</td>
     </tr>`).join('')}
   </tbody></table>`;
@@ -1368,7 +1368,7 @@ function renderPrintAgentJobs(items) {
 async function refreshPrintAgent(force = false) {
   try {
     const [config, status, jobs, events] = await Promise.all([
-      api('/api/print-agent/config'),
+      force || !state.printAgent.config ? api('/api/print-agent/config') : state.printAgent.config,
       api('/api/print-agent/status'),
       api('/api/print-agent/jobs'),
       api('/api/print-agent/events'),
@@ -1378,7 +1378,7 @@ async function refreshPrintAgent(force = false) {
     state.printAgent.jobs = jobs.items || [];
     state.printAgent.events = events.items || [];
 
-    if (force || !state.printAgent.dirty) {
+    if (force && !state.printAgent.dirty) {
       el('print-agent-enabled').value = config.enabled ? 'true' : 'false';
       el('print-agent-server-url').value = config.server_url || '';
       el('print-agent-api-key').value = config.agent_api_key || '';
@@ -1544,7 +1544,7 @@ function buildRemotePrintRequestExample() {
   return [
     'POST /api/remote-print/jobs HTTP/1.1',
     `Host: ${location.host}`,
-    `X-API-Key: ${API_KEY}`,
+    'X-API-Key: <本机授权密钥>',
     'Content-Type: application/json',
     '',
     body,
@@ -1554,7 +1554,7 @@ function buildRemotePrintRequestExample() {
 function renderRemotePrintGuide() {
   const endpoint = `${BASE}/api/remote-print/jobs`;
   el('remote-print-endpoint').value = endpoint;
-  el('remote-print-api-key').value = API_KEY;
+  el('remote-print-api-key').value = '已隐藏';
   el('remote-print-request-example').textContent = buildRemotePrintRequestExample();
 }
 
@@ -1607,7 +1607,7 @@ async function submitRemotePrintJob() {
     resultNode.className = result.ok ? 'ok' : 'err';
     resultNode.textContent = result.ok
       ? `已提交 ${labelCount} 条标签，每条 ${copies} 份${duration}`
-      : `直连打印失败：${result.message || '-'}`;
+      : (result.message || '打印结果未确认，请核对出纸');
     el('remote-print-response').textContent = pretty(result);
     await refreshPrintAgent(true);
   } catch (e) {
@@ -1927,7 +1927,7 @@ async function boot() {
     if (state.activeTab === 'devices') refreshDevices();
     if (state.activeTab === 'control') refreshControlDevices();
     if (state.activeTab === 'device-debug') refreshDebugRuntime();
-    if (state.activeTab === 'print-agent') refreshPrintAgent();
+    if (!document.hidden && state.activeTab === 'print-agent') refreshPrintAgent();
     if (state.activeTab === 'serial-debug') refreshSerialRuntime();
   }, 1200);
 }

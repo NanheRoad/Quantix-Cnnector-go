@@ -145,6 +145,7 @@ cp "${1#/XMLScript=}" "$BATCH_TEST_XML"
 func TestBatchPrintRejectsOutOfOrderAndNonStringData(t *testing.T) {
 	for _, payload := range []map[string]any{
 		{"labels": []any{}},
+		{"labels": []any{map[string]any{"sequence": 1.0, "named_data": map[string]any{"barcode": "  "}}}},
 		{"labels": []any{map[string]any{"sequence": 2.0, "named_data": map[string]any{"barcode": "PK2"}}}},
 		{"labels": []any{map[string]any{"sequence": 1.0, "named_data": map[string]any{"barcode": 10.0}}}},
 	} {

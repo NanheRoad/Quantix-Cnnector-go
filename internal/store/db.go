@@ -9,8 +9,8 @@ import (
 
 	"quantix-connector-go/internal/config"
 
-	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/glebarez/sqlite"
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -56,7 +56,7 @@ func OpenDB(cfg config.Settings) (*gorm.DB, error) {
 		sqlDB.SetMaxIdleConns(1)
 	}
 
-	if err := db.AutoMigrate(&ProtocolTemplate{}, &Device{}); err != nil {
+	if err := db.AutoMigrate(&ProtocolTemplate{}, &Device{}, &PrintReceipt{}); err != nil {
 		return nil, err
 	}
 	if err := ensureSeed(db); err != nil {

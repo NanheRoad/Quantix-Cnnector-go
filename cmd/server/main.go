@@ -34,7 +34,7 @@ func main() {
 	}
 	manager := service.NewDeviceManager(db, cfg)
 	serialDebug := service.NewSerialDebugService()
-	printAgent := service.NewPrintAgentService(cfg.PrintAgent)
+	printAgent := service.NewPersistentPrintAgent(cfg.PrintAgent, db)
 	if err := manager.Startup(context.Background()); err != nil {
 		log.Fatalf("device manager startup failed: %v", err)
 	}

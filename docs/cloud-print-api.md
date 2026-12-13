@@ -6,7 +6,7 @@
 2. 本地 Connector 对外提供的远程直连打印接口（`/api/remote-print/*`）
 3. Connector 作为打印代理，向云端 Quantix 服务调用的任务接口（`/api/print-jobs/*`）
 
-云打印支持双通道同时存在：
+Quantix 网页和安卓入库标签统一使用拉取模式。直连用于兼容和工位试打。同一笔业务只走一条通道。
 
 - 拉取模式：Connector 主动请求云端 `/api/print-jobs/next`，适合内网、门店、车间和离线恢复。
 - 直连模式：远程系统主动调用 Connector `/api/remote-print/jobs`，适合同局域网、VPN、专线或内网穿透。
@@ -76,7 +76,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 {
   "enabled": true,
   "server_url": "http://quantix-server:8050",
-  "agent_api_key": "*****",
+  "agent_api_key": "",
   "client_id": "factory-tsc-01",
   "job_type": "bartender",
   "default_printer_name": "ZDesigner ZT410",
@@ -141,14 +141,14 @@ Base URL 示例：`http://127.0.0.1:8000`
 
 - `enabled`: 是否启用代理。
 - `server_url`: 云端服务地址，保存时会去掉末尾 `/`。
-- `agent_api_key`: Connector 调用云端任务接口时使用，放在请求头 `X-Print-Agent-Key`。
+- `agent_api_key` 用于云端请求头 `X-Print-Agent-Key`。读取配置时返回空串，保存时留空沿用已存的密钥。
 - `client_id`: 代理实例标识，用于拉取/回报任务。
 - `job_type`: 任务类型；为空会归一化为 `bartender`。
 - `default_printer_name`: 任务未指定打印机时的默认值。
 - `bartender_executable`: BarTender 可执行文件路径；为空时将尝试系统默认候选路径。
 - `poll_interval_ms`: 轮询间隔；`<=0` 时默认 `2000`。运行时最低生效间隔为 `500ms`。
-- `long_poll_ms`: 拉取任务时传给云端的长轮询等待时长（毫秒）；`<=0` 默认 `15000`。
-- `max_concurrent_jobs`: 并发 worker 数；`<=0` 默认 `1`，最大 `8`。
+- `long_poll_ms` 保留以兼容旧配置。当前接口立即返回。处理完一笔后立即查询下一笔，活跃期 15 秒内空队列等待 500 毫秒，之后按空闲间隔查询。约每 10 秒请求一次超时检查。
+- `max_concurrent_jobs` 限制直连与拉取共用的执行槽，默认 1，最大 8。云端领取使用一个顺序执行的 worker。每个工位 ID 只运行一个实例，同名打印机串行提交。
 - `skip_jobs_before_startup`: 是否跳过本机云打印代理启动前创建的任务；默认 `true`。
 - `max_job_age_minutes`: 最大可打印任务年龄；默认 `30`，`0` 表示不按年龄限制，最大 `1440`。
 - `missing_created_at_policy`: 云端任务没有创建时间时的处理策略：
@@ -278,7 +278,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 
 字段说明：
 
-- `job_code`: 可选。为空时 Connector 会生成 `DIRECT-...` 编码。
+- `job_code` 为空时每次自动生成新编号。重试相同直连请求需保留原任务号，明确补打时使用新编号。
 - `job_type`: 可选，当前支持 `bartender`，为空时使用代理配置的 `job_type`。
 - `template_code`: 必填。必须能在本地 `template_mappings` 中找到对应 `.btw` 文件。
 - `printer_name`: 可选。为空时使用 `default_printer_name`。
@@ -340,7 +340,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 
 - 请求头必须支持：`X-Print-Agent-Key: <agent_api_key>`
 - `Content-Type: application/json`
-- 2xx 表示成功；非 2xx 会被代理判定为失败并记录错误。
+- 拉取和结果回报都要求 HTTP 2xx 且 JSON 中 `success` 为 `true`。
 
 ### 3.1 拉取下一条任务
 
@@ -351,7 +351,9 @@ Base URL 示例：`http://127.0.0.1:8000`
 ```json
 {
   "client_id": "factory-tsc-01",
-  "job_type": "bartender"
+  "job_type": "bartender",
+  "accept_batch_v1": true,
+  "perform_reclaim": false
 }
 ```
 
@@ -405,7 +407,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 }
 ```
 
-响应体：任意 JSON（2xx 即视为成功）。
+回报得到 HTTP 2xx 且响应包含 `{"success": true}` 才视为已确认。
 
 ### 3.3 回报任务失败
 
@@ -423,7 +425,15 @@ Base URL 示例：`http://127.0.0.1:8000`
 }
 ```
 
-响应体：任意 JSON（2xx 即视为成功）。
+回报得到 HTTP 2xx 且响应包含 `{"success": true}` 才视为已确认。
+
+### 3.4 批量和回传恢复
+
+`job_type` 保持 `bartender`，客户端同时接收 `bartender_batch_v1`。批量任务的 `payload.labels` 每项包含从 1 连续递增的 `sequence` 和字符串字典 `named_data`。十件批量测试应生成一份含十条 `Print` 的 BTXML，调用一次 BarTender。单张与批量的执行上限均为 120 秒。
+
+Connector 启动时在自身数据库创建 `print_receipts`。运行前按服务地址、客户端、通道和任务号占位，并校验内容摘要。重复请求复用保存的结果。若上次中途退出且没有保存结果，按未确认处理，不再次执行。请保留该数据库，切换工位或服务器之前核清待回传记录。
+
+执行结果落盘后先回传，失败时再试一次，未确认显示 `sync_pending`。后台每 5 秒检查同一服务器和工位超过 30 秒未同步的结果，仅重传回执。保存配置时让已领取的任务完成再切换。程序成功退出无法确认每张实际出纸，遇到故障先核对队列和标签，再按缺件补打。
 
 ## 4. 本地执行逻辑说明（BarTender）
 
@@ -442,7 +452,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 
 - `copies <= 0` 时自动按 `1` 处理。
 - 任务未给 `printer_name` 时使用 `default_printer_name`。
-- `payload` 的每个键值会映射为 BTXML 的 `NamedSubString`。
+- 单张的 `payload`、批量每件的 `named_data` 映射为 BTXML 的 `NamedSubString`。
 
 ## 5. 错误码与错误响应
 

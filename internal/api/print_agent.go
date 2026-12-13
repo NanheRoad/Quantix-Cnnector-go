@@ -35,7 +35,9 @@ func (s *Server) printAgentConfig(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "print agent unavailable"})
 		return
 	}
-	c.JSON(http.StatusOK, s.printAgent.CurrentConfig())
+	cfg := s.printAgent.CurrentConfig()
+	cfg.AgentAPIKey = ""
+	c.JSON(http.StatusOK, cfg)
 }
 
 func (s *Server) printAgentBarTenderCandidates(c *gin.Context) {
@@ -49,10 +51,15 @@ func (s *Server) updatePrintAgentConfig(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"detail": "print agent unavailable"})
 		return
 	}
-	var req config.PrintAgentSettings
+	req := s.printAgent.CurrentConfig()
+	storedKey := req.AgentAPIKey
+	req.TemplateMappings = nil
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
 		return
+	}
+	if req.AgentAPIKey == "" {
+		req.AgentAPIKey = storedKey
 	}
 	if err := config.SavePrintAgentSettings(req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"detail": err.Error()})
@@ -60,8 +67,13 @@ func (s *Server) updatePrintAgentConfig(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	s.printAgent.UpdateConfig(ctx, req)
-	c.JSON(http.StatusOK, s.printAgent.CurrentConfig())
+	if err := s.printAgent.UpdateConfig(ctx, req); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"detail": err.Error()})
+		return
+	}
+	cfg := s.printAgent.CurrentConfig()
+	cfg.AgentAPIKey = ""
+	c.JSON(http.StatusOK, cfg)
 }
 
 func (s *Server) printAgentJobs(c *gin.Context) {

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
 	"quantix-connector-go/internal/config"
 )
 
@@ -125,6 +126,9 @@ type printerSubmission struct {
 }
 
 type PrintAgentService struct {
+	journal            *gorm.DB
+	generation         uint64
+	nextSweep          time.Time
 	mu                 sync.Mutex
 	pollMu             sync.Mutex
 	printerSubmissions map[string]*printerSubmission
@@ -166,6 +170,7 @@ func (s *PrintAgentService) Start(ctx context.Context) {
 
 func (s *PrintAgentService) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	s.generation++
 	cancel := s.cancel
 	done := s.done
 	s.cancel = nil
@@ -186,46 +191,47 @@ func (s *PrintAgentService) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (s *PrintAgentService) UpdateConfig(ctx context.Context, cfg config.PrintAgentSettings) {
+func (s *PrintAgentService) UpdateConfig(ctx context.Context, cfg config.PrintAgentSettings) error {
 	cfg = normalizeAgentCfg(cfg)
 	s.mu.Lock()
+	s.generation++
+	version := s.generation
 	s.cfg = cfg
 	s.status.Enabled = cfg.Enabled
 	s.status.ServerURL = cfg.ServerURL
 	s.status.ClientID = cfg.ClientID
 	s.status.JobType = cfg.JobType
-	s.status.WorkerCount = cfg.MaxConcurrentJobs
-	s.execSem = make(chan struct{}, cfg.MaxConcurrentJobs)
-	cancel := s.cancel
 	done := s.done
-	s.cancel = nil
-	s.done = nil
-	s.status.Running = false
-	s.status.ActiveJobs = 0
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	start := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.generation != version {
+			return
+		}
+		s.execSem = make(chan struct{}, cfg.MaxConcurrentJobs)
+		s.startLocked(context.Background(), cfg)
 	}
 	if done != nil {
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return
+			go func() { <-done; start() }()
+			return errors.New("配置已保存，等待原任务结束后自动应用，请检查运行状态")
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.startLocked(ctx, cfg)
+	start()
+	return nil
 }
 
 func (s *PrintAgentService) startLocked(_ context.Context, cfg config.PrintAgentSettings) {
 	if !cfg.Enabled {
 		return
 	}
-	workerCount := cfg.MaxConcurrentJobs
-	if workerCount <= 0 {
-		workerCount = 1
-	}
+	workerCount := 1 // 每个工位只有一个 FIFO 领取器
 	loopCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	started := time.Now()
@@ -238,6 +244,10 @@ func (s *PrintAgentService) startLocked(_ context.Context, cfg config.PrintAgent
 	go func(localCfg config.PrintAgentSettings, workers int) {
 		defer close(done)
 		var wg sync.WaitGroup
+		if s.journal != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); s.syncReceipts(loopCtx, localCfg) }()
+		}
 		for i := 0; i < workers; i++ {
 			wg.Add(1)
 			go func() {
@@ -378,7 +388,7 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 	default:
 	}
 	printStarted := time.Now()
-	result, execErr := s.executeTaskLimited(ctx, task, cfg, "direct")
+	result, execErr := s.executeOnce(ctx, task, cfg, "direct")
 	printDuration := time.Since(printStarted).Milliseconds()
 	record := PrintAgentJobRecord{
 		Time:         time.Now(),
@@ -430,7 +440,7 @@ func (s *PrintAgentService) ExecuteDirectJob(ctx context.Context, req DirectPrin
 		PrinterName:  task.PrinterName,
 		Stage:        "success",
 		Status:       "ok",
-		Message:      "直连打印完成",
+		Message:      "已提交至打印机",
 		DurationMS:   printDuration,
 	})
 	s.mu.Unlock()
@@ -442,11 +452,10 @@ func (s *PrintAgentService) loop(ctx context.Context, cfg config.PrintAgentSetti
 	if interval < 500*time.Millisecond {
 		interval = 500 * time.Millisecond
 	}
+	var busyUntil time.Time
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
 		claimed, err := s.pollOnce(ctx, cfg)
 		if err != nil {
@@ -462,11 +471,11 @@ func (s *PrintAgentService) loop(ctx context.Context, cfg config.PrintAgentSetti
 			}
 		}
 		if claimed {
+			busyUntil = time.Now().Add(15 * time.Second)
 			continue
 		}
 		idleSleep := interval
-		if cfg.LongPollMS > 0 && idleSleep > 500*time.Millisecond {
-			// Long-poll already blocks on server; avoid stacking another long idle wait.
+		if time.Now().Before(busyUntil) {
 			idleSleep = 500 * time.Millisecond
 		}
 		select {
@@ -655,7 +664,7 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 	}
 	jobCtx := context.Background()
 	printStarted := time.Now()
-	result, execErr := s.executeTaskLimited(jobCtx, task, cfg, "pull")
+	result, execErr := s.executeOnce(jobCtx, task, cfg, "pull")
 	printDuration := time.Since(printStarted).Milliseconds()
 	if execErr != nil {
 		reportCtx, cancel := context.WithTimeout(context.Background(), printAgentReportTimeout)
@@ -683,8 +692,8 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 			JobCode:      task.JobCode,
 			TemplateCode: task.TemplateCode,
 			PrinterName:  task.PrinterName,
-			Status:       "failed",
-			Message:      execErr.Error(),
+			Status:       historyState("failed", reportErr),
+			Message:      historyMessage(execErr.Error(), reportErr),
 			Result:       result,
 		})
 		s.mu.Lock()
@@ -742,8 +751,8 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 		JobCode:      task.JobCode,
 		TemplateCode: task.TemplateCode,
 		PrinterName:  task.PrinterName,
-		Status:       "success",
-		Message:      "print completed",
+		Status:       historyState("success", err),
+		Message:      historyMessage("已提交至打印机", err),
 		Result:       result,
 	})
 	s.mu.Lock()
@@ -760,14 +769,14 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 		s.status.LastError = err.Error()
 		s.status.LastErrorAt = time.Now()
 		s.status.ConsecutiveFailures++
-		s.status.CurrentStage = "reporting"
-		s.status.CurrentStageText = printAgentStageText("reporting")
+		s.status.CurrentStage = "sync_pending"
+		s.status.CurrentStageText = "已执行，等待补传结果"
 	}
 	status := "ok"
-	message := "打印完成，已回传云端"
+	message := "已提交至打印机，已回传云端"
 	if err != nil {
 		status = "failed"
-		message = "打印已完成，但回传云端失败：" + err.Error()
+		message = "已提交至打印机，等待补传结果 " + err.Error()
 	}
 	s.pushEventLocked(PrintAgentEvent{
 		Mode:         "pull",
@@ -786,6 +795,19 @@ func (s *PrintAgentService) pollOnce(ctx context.Context, cfg config.PrintAgentS
 	})
 	s.mu.Unlock()
 	return true, nil
+}
+
+func historyState(outcome string, err error) string {
+	if err != nil {
+		return "sync_pending"
+	}
+	return outcome
+}
+func historyMessage(message string, err error) string {
+	if err != nil {
+		return message + "，等待补传结果"
+	}
+	return message
 }
 
 func (s *PrintAgentService) setError(err error) {
@@ -1008,8 +1030,11 @@ func (s *PrintAgentService) claimNextJob(ctx context.Context, cfg config.PrintAg
 	if cfg.JobType == "bartender" {
 		body["accept_batch_v1"] = true
 	}
-	if cfg.LongPollMS > 0 {
-		body["wait_ms"] = cfg.LongPollMS
+	// 该接口立即返回。清理过期任务每十秒一次，空闲领取只读。
+	sweep := time.Now().After(s.nextSweep)
+	body["perform_reclaim"] = sweep
+	if sweep {
+		s.nextSweep = time.Now().Add(10 * time.Second)
 	}
 	var resp struct {
 		Success bool            `json:"success"`
@@ -1042,11 +1067,13 @@ func (s *PrintAgentService) reportFailed(ctx context.Context, cfg config.PrintAg
 
 func (s *PrintAgentService) reportJobResult(ctx context.Context, cfg config.PrintAgentSettings, task *remotePrintJob, status string, body map[string]any) error {
 	endpoint := fmt.Sprintf("%s/api/print-jobs/%d/%s", cfg.ServerURL, task.ID, status)
-	if task.JobType != BatchPrintJobType {
-		return s.doJSON(ctx, cfg, http.MethodPost, endpoint, body, nil)
-	}
+
 	report := func() error {
-		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		timeout := 10 * time.Second
+		if s.journal != nil && body["result"] != nil {
+			timeout = 2 * time.Second
+		} // 已落盘的回执可在后台继续补传
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var resp struct {
 			Success bool   `json:"success"`
@@ -1058,7 +1085,7 @@ func (s *PrintAgentService) reportJobResult(ctx context.Context, cfg config.Prin
 		if !resp.Success {
 			return fmt.Errorf("Quantix 未确认打印结果: %s", resp.Message)
 		}
-		return nil
+		return s.acknowledge(cfg, task)
 	}
 	err := report()
 	if err == nil {
@@ -1214,12 +1241,8 @@ func (s *PrintAgentService) executeTask(ctx context.Context, task *remotePrintJo
 	}
 	_ = tempFile.Close()
 
-	cmd := exec.Command(exePath, "/XMLScript="+tempPath, "/X")
-	if task.JobType == BatchPrintJobType {
-		batchCtx, cancel := context.WithTimeout(ctx, printAgentBatchTimeout)
-		defer cancel()
-		cmd = exec.CommandContext(batchCtx, exePath, "/XMLScript="+tempPath, "/X")
-	}
+	cmd := exec.CommandContext(ctx, exePath, "/XMLScript="+tempPath, "/X")
+	cmd.WaitDelay = 2 * time.Second
 	started := time.Now()
 	output, err := cmd.CombinedOutput()
 	result := map[string]any{
@@ -1234,10 +1257,8 @@ func (s *PrintAgentService) executeTask(ctx context.Context, task *remotePrintJo
 	}
 	if err != nil {
 		result["exec_error"] = err.Error()
-		if task.JobType == BatchPrintJobType {
-			return result, fmt.Errorf("批量打印未确认，请核对已出纸标签后再补打: %w", err)
-		}
-		return result, fmt.Errorf("bartender execute failed: %w", err)
+		result["unconfirmed"] = true
+		return result, fmt.Errorf("打印未确认，请核对已出纸标签后再补打: %w", err)
 	}
 	return result, nil
 }
@@ -1290,7 +1311,11 @@ func (s *PrintAgentService) executeTaskLimited(ctx context.Context, task *remote
 		DurationMS:   waitDuration,
 	})
 	s.mu.Unlock()
-	return s.executeTask(ctx, task, cfg, printerName)
+	result, err := s.executeTask(ctx, task, cfg, printerName)
+	if result != nil {
+		result["queue_duration_ms"] = waitDuration
+	}
+	return result, err
 }
 
 // Only one process at a time submits work to a given printer, including direct tests.
@@ -1441,6 +1466,9 @@ func buildBatchBTXML(templatePath, printerName string, copies int, jobCode strin
 		namedData, _ := label["named_data"].(map[string]any)
 		if len(namedData) == 0 {
 			return "", 0, fmt.Errorf("第 %d 条标签的 named_data 必须是非空对象", i+1)
+		}
+		if barcode, ok := namedData["barcode"].(string); ok && strings.TrimSpace(barcode) == "" {
+			return "", 0, fmt.Errorf("第 %d 条标签缺少包装码", i+1)
 		}
 		for name, value := range namedData {
 			if _, ok := value.(string); !ok || strings.TrimSpace(name) == "" {
