@@ -28,6 +28,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("open db failed: %v", err)
 	}
+	if err := api.RecoverImport(db); err != nil {
+		log.Fatalf("recover configuration: %v", err)
+	}
+	cfg = config.Load()
 	sqlDB, err := db.DB()
 	if err != nil {
 		log.Fatalf("open sql db handle failed: %v", err)
@@ -42,6 +46,8 @@ func main() {
 
 	server := api.NewServer(cfg, db, manager, serialDebug, printAgent)
 	router := server.Router()
+	backupCtx, stopBackups := context.WithCancel(context.Background())
+	go server.RunBackups(backupCtx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.BackendHost + ":" + itoa(cfg.BackendPort),
@@ -67,6 +73,7 @@ func main() {
 	shutdownDone := make(chan struct{})
 	shutdown := func(reason string) {
 		shutdownOnce.Do(func() {
+			stopBackups()
 			log.Printf("shutdown: %s", reason)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -102,13 +109,10 @@ func main() {
 
 	frontendURL := fmt.Sprintf("http://%s:%d", browserHost(cfg.BackendHost), cfg.BackendPort)
 	err = trayapp.Run(trayapp.Options{
-		FrontendURL: frontendURL,
-		LogPath:     logPath,
-		GetAPIKey:   server.CurrentAPIKey,
-		UpdateAPIKey: func(v string) error {
-			server.SetAPIKey(v)
-			return config.SaveAPIKey(v)
-		},
+		FrontendURL:  frontendURL,
+		LogPath:      logPath,
+		GetAPIKey:    server.CurrentAPIKey,
+		UpdateAPIKey: server.SaveAPIKey,
 		OnQuit: func() {
 			shutdown("tray menu")
 		},

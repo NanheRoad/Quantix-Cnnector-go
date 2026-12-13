@@ -169,12 +169,11 @@ func envOrLocal(key, local string) string {
 }
 
 func saveLocalConfig(cfg localConfig) error {
-	path := localConfigPath()
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return atomicLocalWrite(data)
 }
 
 func normalizePrintAgentSettings(in PrintAgentSettings) PrintAgentSettings {
@@ -263,4 +262,72 @@ func atoi(v string, fallback int) int {
 func parseBool(v string) bool {
 	s := strings.ToLower(strings.TrimSpace(v))
 	return s == "1" || s == "true" || s == "yes" || s == "on"
+}
+
+// WithLocalUpdate restores the exact previous file if the enclosing DB commit fails.
+func WithLocalUpdate(key, code, name *string, print *PrintAgentSettings, commit func(func() error) error) error {
+	localConfigMu.Lock()
+	defer localConfigMu.Unlock()
+	path := localConfigPath()
+	raw, err := os.ReadFile(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return err
+	}
+	var cfg localConfig
+	if !missing {
+		if err = json.Unmarshal(raw, &cfg); err != nil {
+			return err
+		}
+	}
+	if key != nil {
+		cfg.APIKey = *key
+	}
+	if code != nil {
+		cfg.WorkstationCode = *code
+	}
+	if name != nil {
+		cfg.WorkstationName = *name
+	}
+	if print != nil {
+		cfg.PrintAgent = normalizePrintAgentSettings(*print)
+	}
+	written := false
+	err = commit(func() error {
+		if e := saveLocalConfig(cfg); e != nil {
+			return e
+		}
+		written = true
+		return nil
+	})
+	if err != nil && written {
+		var restore error
+		if missing {
+			restore = os.Remove(path)
+		} else {
+			restore = atomicLocalWrite(raw)
+		}
+		if restore != nil {
+			return fmt.Errorf("本地配置回滚失败，请使用自动备份恢复：%w", restore)
+		}
+	}
+	return err
+}
+func atomicLocalWrite(data []byte) error {
+	f, err := os.CreateTemp(".", ".quantix-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), localConfigPath())
 }

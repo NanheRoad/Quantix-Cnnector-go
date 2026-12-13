@@ -55,6 +55,56 @@
         <span id="workstation-result"></span>
       </div>
     </div>
+    <div class="panel" id="backup-panel">
+      <h3>配置备份与恢复</h3>
+      <p>将已保存的工位、设备、协议和云打印配置导出为 JSON 文件。导入前可预览变更。</p>
+      <div class="row">
+        <button id="backup-open" class="btn-pri">导出配置</button>
+        <button id="restore-open" class="btn-sec">导入配置</button>
+        <button id="history-open">历史与自动备份</button>
+        <button id="batch-open">批量生成工位配置</button>
+        <span id="backup-result" role="status"></span>
+      </div>
+      <div id="restore-runtime"></div>
+      <dialog id="history-dialog">
+        <h3>历史与自动备份</h3>
+        <label class="backup-option"><input type="checkbox" id="history-change">修改配置前自动备份</label>
+        <label for="history-hours">距上次备份的间隔（小时，0 表示关闭）</label><input type="number" id="history-hours" min="0" max="168">
+        <p>连接器运行时生效。最近 10 份完整配置保存在本机，含明文密钥，不含模板附件。</p>
+        <div class="row"><button id="history-save">保存策略</button><button class="btn-pri" id="history-create">立即备份</button></div>
+        <p id="history-status" role="status"></p><div id="history-list"></div><div class="row"><button data-close>关闭</button></div>
+      </dialog>
+      <dialog id="batch-dialog"><h3>批量生成工位配置</h3><p>每行填写工位代码和名称，用逗号分开。按当前设备、协议、打印配置和映射生成 ZIP，排除认证密钥，默认停用云打印。请检查自定义参数后再分发。</p><textarea rows="6" id="batch-codes" placeholder="WS001,称量间一&#10;WS002,称量间二"></textarea><div id="batch-error" class="err"></div><div class="row"><button data-close>取消</button><button id="batch-download" class="btn-pri">下载 ZIP</button></div></dialog>
+      <dialog id="backup-dialog" aria-labelledby="backup-title">
+        <h3 id="backup-title">导出配置</h3>
+        <div id="backup-scopes">
+          <label><input type="checkbox" checked value="workstation">工位配置</label>
+          <label><input type="checkbox" checked value="devices">设备及连接配置</label>
+          <label><input type="checkbox" checked value="protocol_templates">协议模板</label>
+          <label><input type="checkbox" checked value="print_agent">云打印配置</label>
+          <label><input type="checkbox" checked value="template_mappings">打印模板映射</label>
+          <label><input type="checkbox" checked value="secrets">包含认证密钥</label>
+        </div>
+        <label class="backup-option"><input type="checkbox" id="backup-files">打包映射的 .btw 模板文件（总计最多 20 MB）</label><p id="backup-note"></p>
+        <div id="backup-error" role="alert" class="err"></div>
+        <div class="row"><button data-close>取消</button><button id="backup-download" class="btn-pri">下载 JSON</button></div>
+      </dialog>
+      <dialog id="restore-dialog" aria-labelledby="restore-title">
+        <h3 id="restore-title">导入配置</h3>
+        <div class="grid-2">
+          <div><label for="restore-file">配置文件</label><input type="file" id="restore-file" accept=".json,application/json"></div>
+          <div><label for="restore-mode">导入模式</label><select id="restore-mode"><option value="merge">合并配置</option><option value="add">仅新增</option><option value="replace">完全覆盖</option></select></div>
+        </div>
+        <p id="restore-note"></p>
+        <label class="backup-option"><input type="checkbox" id="restore-probe">检测网络设备 TCP 连通性（仅限可信配置）</label>
+        <div id="restore-options" class="grid-2"></div><p id="restore-checks" class="warning"></p>
+        <div id="restore-summary" role="status"></div>
+        <div id="restore-list" hidden><table><thead><tr><th>类型</th><th>名称 / 编码</th><th>操作</th><th>变更字段及前后值</th></tr></thead><tbody></tbody></table></div>
+        <p>仅导入可信文件。确认时自动将本机完整配置（含明文密钥）保存到 backups 目录，保留最近 10 份。</p>
+        <div id="restore-error" role="alert" class="err"></div>
+        <div class="row"><button data-close>取消</button><button id="restore-apply" disabled class="btn-pri">确认导入</button></div>
+      </dialog>
+    </div>
   </section>
 
   <section class="page" id="page-devices">

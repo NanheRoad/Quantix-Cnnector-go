@@ -702,3 +702,23 @@ pre {
     flex: 1 1 100%;
   }
 }
+
+#backup-panel p, #backup-result { color: var(--muted); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+#backup-panel dialog { width: min(520px, 94vw); max-height: 90vh; padding: 24px; border: 1px solid var(--line); border-radius: 16px; color: var(--text); box-shadow: var(--shadow); }
+#backup-panel dialog::backdrop { background: rgba(16,32,61,.38); }
+#backup-panel dialog .row { justify-content: flex-end; margin-top: 18px; }
+#backup-panel #restore-dialog { width: min(760px, 94vw); }
+#backup-scopes { display: grid; grid-template-columns: repeat(auto-fit,minmax(165px,1fr)); gap: 14px; margin: 22px 0; }
+#backup-scopes label { display: flex; align-items: center; gap: 8px; margin: 0; cursor: pointer; }
+#backup-scopes input { width: 16px; height: 16px; margin: 0; accent-color: var(--pri); }
+#backup-panel button:disabled { cursor: not-allowed; opacity: .5; }
+#restore-list { overflow: auto; max-height: 36vh; margin-top: 12px; }
+#restore-list td { overflow-wrap: anywhere; white-space: normal; }
+#restore-list .removed, #backup-panel .warning { color: var(--err); }
+#restore-summary { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+#backup-panel .backup-option {display:flex;align-items:center;gap:8px;margin:14px 0}
+#backup-panel .backup-option input {width:16px;height:16px;margin:0}
+#history-list {max-height:35vh;overflow:auto}
+#history-list .row {justify-content:space-between; margin:4px 0;padding:6px;border-bottom:1px solid var(--line);font-size:14px}
+#restore-list td:last-child {white-space:pre-line;min-width:170px}
+#restore-runtime {font-size:14px;line-height:2;margin-top:10px}

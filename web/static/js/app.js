@@ -1,3 +1,4 @@
+import { setupBackup } from './backup.js';
 const initialKey = new URLSearchParams(location.search).get('api_key');
 if (initialKey !== null) localStorage.setItem('quantix_api_key', initialKey);
 const API_KEY = localStorage.getItem('quantix_api_key') || 'quantix-dev-key';
@@ -659,10 +660,12 @@ function protocolDescText(desc) {
   return PROTOCOL_DESC_TEXT[text] || text;
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, rawText = false) {
   const headers = { 'X-API-Key': API_KEY, ...(options.headers || {}) };
   const resp = await fetch(`${BASE}${path}`, { ...options, headers });
+  if (rawText === 'blob' && resp.ok) return resp.blob();
   const text = await resp.text();
+  if (rawText && resp.ok) return text;
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
   if (!resp.ok) {
@@ -1911,6 +1914,7 @@ function bindEvents() {
 
 async function boot() {
   setupTabs();
+  setupBackup(api);
   bindEvents();
   renderRemotePrintGuide();
   initProtocolEditors();

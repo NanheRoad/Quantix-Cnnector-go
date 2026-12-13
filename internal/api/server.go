@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	webembed "quantix-connector-go"
@@ -15,6 +16,7 @@ import (
 )
 
 type Server struct {
+	configGate      sync.RWMutex
 	cfg             config.Settings
 	db              *gorm.DB
 	manager         *service.DeviceManager
@@ -64,7 +66,17 @@ func (s *Server) Router() *gin.Engine {
 	r.GET("/ws", s.websocketStream)
 
 	protected := r.Group("/")
-	protected.Use(s.requireAPIKey())
+	protected.Use(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/api/config/") || (c.Request.Method != "GET" && changeRoute.MatchString(c.FullPath())) {
+			s.configGate.Lock()
+			defer s.configGate.Unlock()
+		} else if c.Request.Method != "GET" {
+			s.configGate.RLock()
+			defer s.configGate.RUnlock()
+		}
+		c.Next()
+	}, s.requireAPIKey(), s.backupMutation)
+	s.registerBackupRoutes(protected)
 	s.registerDeviceRoutes(protected)
 	s.registerProtocolRoutes(protected)
 	s.registerCategoryRoutes(protected)
