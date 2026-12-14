@@ -174,3 +174,18 @@ func TestPrinterSubmissionSerializesSamePrinterAcrossModes(t *testing.T) {
 	}
 	otherRelease()
 }
+
+func TestExecutionBudget(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{`{}`, printAgentBatchTimeout}, {`{"execution_timeout_seconds":45}`, 45 * time.Second},
+		{`{"execution_timeout_seconds":300}`, printAgentBatchTimeout},
+	} {
+		var job remotePrintJob
+		if err := json.Unmarshal([]byte(tc.raw), &job); err != nil || job.executionTimeout() != tc.want {
+			t.Fatalf("%s: %s %v", tc.raw, job.executionTimeout(), err)
+		}
+	}
+}

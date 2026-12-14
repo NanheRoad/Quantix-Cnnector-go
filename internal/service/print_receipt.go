@@ -22,9 +22,17 @@ func receiptScope(cfg config.PrintAgentSettings, mode string) string {
 	return receiptHash(cfg.ServerURL, cfg.ClientID, mode)
 }
 
+// 旧版服务端及直连沿用本地上限，服务端可缩短执行预算。
+func (task *remotePrintJob) executionTimeout() time.Duration {
+	if task.ExecutionSeconds > 0 && task.ExecutionSeconds < int(printAgentBatchTimeout/time.Second) {
+		return time.Duration(task.ExecutionSeconds) * time.Second
+	}
+	return printAgentBatchTimeout
+}
+
 // 占位必须先于外部进程。崩溃留下的空结果只能人工核对，不能重新执行。
 func (s *PrintAgentService) executeOnce(ctx context.Context, task *remotePrintJob, cfg config.PrintAgentSettings, mode string) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, printAgentBatchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, task.executionTimeout())
 	defer cancel()
 	if s.journal == nil {
 		return s.executeTaskLimited(ctx, task, cfg, mode)

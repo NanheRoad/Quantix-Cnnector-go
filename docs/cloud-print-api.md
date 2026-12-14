@@ -429,7 +429,7 @@ Base URL 示例：`http://127.0.0.1:8000`
 
 ### 3.4 批量和回传恢复
 
-`job_type` 保持 `bartender`，客户端同时接收 `bartender_batch_v1`。批量任务的 `payload.labels` 每项包含从 1 连续递增的 `sequence` 和字符串字典 `named_data`。十件批量测试应生成一份含十条 `Print` 的 BTXML，调用一次 BarTender。单张与批量的执行上限均为 120 秒。
+`job_type` 保持 `bartender`，客户端同时接收 `bartender_batch_v1`。批量任务的 `payload.labels` 每项包含从 1 连续递增的 `sequence` 和字符串字典 `named_data`。十件批量测试应生成一份含十条 `Print` 的 BTXML，调用一次 BarTender。单张和批量的本地执行上限均为 120 秒。领取响应的 `data.execution_timeout_seconds` 可缩短上限，旧版缺省时沿用本地值。Quantix 默认在领取后 180 秒进入待核对。
 
 Connector 启动时在自身数据库创建 `print_receipts`。运行前按服务地址、客户端、通道和任务号占位，并校验内容摘要。重复请求复用保存的结果。若上次中途退出且没有保存结果，按未确认处理，不再次执行。请保留该数据库，切换工位或服务器之前核清待回传记录。
 
