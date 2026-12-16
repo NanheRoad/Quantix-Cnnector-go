@@ -191,3 +191,19 @@
 2026/07/29 16:14:21.211228 tray unavailable: exit status 0xffffffff
 2026/07/29 16:14:21.211845 fallback to signal mode; press Ctrl+C to exit
 2026/07/29 16:14:56.586330 shutdown: signal: interrupt
+2026/12/16 10:32:03.535240 log file: D:\Code\Quantix-Cnnector-go\logs\quantix.log
+2026/12/16 10:32:03.671897 Quantix server listening on http://0.0.0.0:8000
+2026/12/16 10:41:12.436954 shutdown: signal: terminated
+2026/12/16 10:41:12.467185 tray unavailable: exit status 1
+2026/12/16 10:41:12.468697 fallback to signal mode; press Ctrl+C to exit
+2026/12/16 10:41:50.723791 log file: D:\Code\Quantix-Cnnector-go\logs\quantix.log
+2026/12/16 10:41:50.806765 Quantix server listening on http://0.0.0.0:8000
+2026/12/16 12:34:59.573709 shutdown: signal: terminated
+2026/12/16 12:34:59.589086 tray unavailable: exit status 1
+2026/12/16 12:34:59.589602 fallback to signal mode; press Ctrl+C to exit
+2026/12/16 13:10:00.966836 log file: D:\Code\Quantix-Cnnector-go\logs\quantix.log
+2026/12/16 13:10:01.025167 Quantix server listening on http://0.0.0.0:8000
+2026/12/16 13:25:00.689543 log file: D:\Code\Quantix-Cnnector-go\logs\quantix.log
+2026/12/16 13:25:00.740291 Quantix server listening on http://0.0.0.0:8000
+2026/12/16 13:25:18.212492 log file: D:\Code\Quantix-Cnnector-go\logs\quantix.log
+2026/12/16 13:25:18.268207 Quantix server listening on http://0.0.0.0:8000

@@ -1319,16 +1319,23 @@ function renderPrintAgentStatus(status) {
   </div>`;
 }
 
+let eventWidths;
+let pendingEvents = null;
 function renderPrintAgentEvents(items) {
+  const host = el('print-agent-events');
+  const previous = host.querySelector('.event-table-wrap');
+  // Keep the visible history stable even when new entries push old rows out of the limit.
+  if (previous?.scrollTop > 0) {
+    pendingEvents = items || [];
+    return;
+  }
+  pendingEvents = null;
   const rows = (Array.isArray(items) ? items : []).slice(0, 30);
   if (!rows.length) {
     el('print-agent-events').innerHTML = '<div class="diag">暂无任务流水</div>';
     return;
   }
-  el('print-agent-events').innerHTML = `<div class="event-table-wrap"><table class="event-table"><thead><tr>
-    <th>时间</th><th>阶段</th><th>任务</th><th>模式</th><th>耗时</th><th>说明</th>
-  </tr></thead><tbody>
-    ${rows.map(item => {
+  const html = rows.map(item => {
       const status = item.status || '';
       const title = [
         item.message || '',
@@ -1344,8 +1351,43 @@ function renderPrintAgentEvents(items) {
         <td>${escapeHTML(formatDurationMS(item.duration_ms))}</td>
         <td class="event-message">${escapeHTML(item.message || '-')}</td>
       </tr>`;
-    }).join('')}
-  </tbody></table></div>`;
+    }).join('');
+  if (previous) {
+    previous.querySelector('tbody').innerHTML = html;
+    return;
+  }
+  host.innerHTML = `<div class="event-table-wrap"><table class="event-table"><thead><tr>
+    <th>时间</th><th>阶段</th><th>任务</th><th>模式</th><th>耗时</th><th>说明</th>
+  </tr></thead><tbody>${html}</tbody></table></div>`;
+  const table = host.querySelector('table');
+  const headers = Array.from(table.tHead.rows[0].cells);
+  function applyWidths() {
+    table.style.width = eventWidths.reduce((a, b) => a + b, 0) + 'px';
+    headers.forEach((th, i) => th.style.width = eventWidths[i] + 'px');
+  }
+  if (eventWidths) applyWidths();
+  table.parentElement.addEventListener('scroll', () => {
+    if (table.parentElement.scrollTop === 0 && pendingEvents) renderPrintAgentEvents(pendingEvents);
+  });
+  headers.forEach((th, i) => {
+    const grip = document.createElement('span');
+    grip.className = 'event-grip';
+    grip.title = '拖动调整列宽';
+    th.appendChild(grip);
+    grip.onpointerdown = e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      eventWidths = headers.map(cell => cell.offsetWidth);
+      const start = eventWidths[i];
+      grip.setPointerCapture(e.pointerId);
+      grip.onpointermove = move => {
+        if (move.pointerId !== e.pointerId) return;
+        eventWidths[i] = Math.max(56, start + move.clientX - e.clientX);
+        applyWidths();
+      };
+      grip.onlostpointercapture = () => { grip.onpointermove = null; };
+    };
+  });
 }
 
 function renderPrintAgentJobs(items) {
@@ -1498,7 +1540,7 @@ function applyTemplateMapping() {
   }
 }
 
-function fillRemotePrintExample() {
+function fillRemotePrintExample(count = 10) {
   if (!el('remote-print-template-code').value.trim()) {
     el('remote-print-template-code').value = el('print-agent-template-code').value.trim() || 'material_label_v1';
   }
@@ -1516,7 +1558,7 @@ function fillRemotePrintExample() {
   };
   const batch = el('remote-print-mode').value === 'bartender_batch_v1';
   el('remote-print-payload').value = pretty(batch ? {
-    labels: Array.from({ length: 10 }, (_, i) => {
+    labels: Array.from({ length: count }, (_, i) => {
       const number = String(i + 1).padStart(3, '0');
       return {
         sequence: i + 1,
@@ -1859,12 +1901,14 @@ function bindEvents() {
   el('print-agent-template-browse').addEventListener('click', browseTemplateFile);
   el('print-agent-template-apply').addEventListener('click', applyTemplateMapping);
   el('remote-print-submit').addEventListener('click', submitRemotePrintJob);
-  el('remote-print-fill-example').addEventListener('click', fillRemotePrintExample);
+  el('remote-print-fill-three').addEventListener('click', () => fillRemotePrintExample(3));
+  el('remote-print-fill-example').addEventListener('click', () => fillRemotePrintExample());
   el('remote-print-mode').addEventListener('change', () => {
     const batch = el('remote-print-mode').value === 'bartender_batch_v1';
     el('remote-print-mode-hint').textContent = batch
-      ? '提交后会实际出纸。示例包含 10 条不同包装码，请按 001–010 核对出纸顺序。份数按每条标签计算。'
+      ? '提交后会实际出纸。请按包装码编号从 001 起核对出纸顺序。份数按每条标签计算。'
       : '提交后会使用所选打印机实际出纸。';
+    el('remote-print-fill-three').hidden = !batch;
     el('remote-print-fill-example').textContent = batch ? '填入 10 条示例' : '填入示例';
     fillRemotePrintExample();
   });

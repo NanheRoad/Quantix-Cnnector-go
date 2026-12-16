@@ -1,3 +1,23 @@
-﻿{
-    "api_key":  ""
+{
+  "api_key": "",
+  "workstation_code": "W01",
+  "workstation_name": "B线称量一",
+  "print_agent": {
+    "enabled": true,
+    "server_url": "http://127.0.0.1:8050",
+    "agent_api_key": "quantix-print-2026",
+    "client_id": "TSC-CLIENT-01",
+    "job_type": "bartender",
+    "default_printer_name": "Bar Code Printer T-4403E",
+    "bartender_executable": "D:\\ProgramFiles\\Bartender\\BarTend.exe",
+    "poll_interval_ms": 2000,
+    "long_poll_ms": 15000,
+    "max_concurrent_jobs": 1,
+    "skip_jobs_before_startup": true,
+    "max_job_age_minutes": 30,
+    "missing_created_at_policy": "print",
+    "template_mappings": {
+      "material_label_v1": "D:\\Code\\Quantix\\文档1.btw"
+    }
+  }
 }

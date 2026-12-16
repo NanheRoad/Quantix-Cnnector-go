@@ -582,6 +582,18 @@ small { color: var(--muted); }
   text-overflow: ellipsis;
 }
 
+.event-table th { position: relative; }
+.event-grip {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(#adbfdf, #adbfdf) center / 2px 50% no-repeat;
+}
+.event-grip:hover, .event-grip:active { background-color: #c8ddff; }
+
 .event-table th:nth-child(1),
 .event-table td:nth-child(1) { width: 176px; }
 .event-table th:nth-child(2),
